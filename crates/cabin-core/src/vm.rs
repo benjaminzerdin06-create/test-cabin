@@ -15,6 +15,7 @@ use serde_json::json;
 use uds_windows::UnixStream;
 
 use crate::config::Config;
+use crate::input::Input;
 use crate::qmp::Qmp;
 use crate::{doctor, ssh};
 
@@ -100,6 +101,31 @@ impl Vm {
     /// An ssh command that runs `script` in the running VM.
     pub fn ssh(&self, script: &str) -> Result<Command> {
         Ok(ssh::command(&self.key(), self.state()?.ssh_port, script))
+    }
+
+    /// Runs `script` in the VM and returns what it printed.
+    pub fn output(&self, script: &str) -> Result<String> {
+        let out = self.ssh(script)?.stdin(Stdio::null()).output()?;
+        let error = String::from_utf8_lossy(&out.stderr);
+        ensure!(
+            out.status.success(),
+            "the VM reported: {}",
+            if error.trim().is_empty() {
+                "no answer"
+            } else {
+                error.trim()
+            }
+        );
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// The VM's virtual screen, mouse and keyboard.
+    pub fn input(&self) -> Result<Input<UnixStream>> {
+        Ok(Input {
+            qmp: self.qmp()?,
+            width: self.config.vm.width,
+            height: self.config.vm.height,
+        })
     }
 
     /// Builds the Debian base from the downloaded image. Takes a few minutes.

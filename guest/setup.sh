@@ -11,7 +11,7 @@ echo "linux-base linux-base/removing-running-kernel boolean false" | debconf-set
 apt-get purge -qy 'linux-image-cloud-amd64' 'linux-image-.*-cloud-amd64'
 
 apt_install xserver-xorg-core xserver-xorg-input-libinput xserver-xorg-legacy \
-  xinit xauth x11-xserver-utils openbox xterm xdotool dbus-user-session fonts-dejavu-core \
+  xinit xauth x11-xserver-utils x11-utils openbox xterm xdotool dbus-user-session fonts-dejavu-core \
   systemd-zram-generator ca-certificates curl git rsync less nano man-db
 
 cat > /etc/X11/Xwrapper.config <<'X'
