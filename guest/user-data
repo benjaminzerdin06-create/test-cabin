@@ -1,0 +1,12 @@
+#cloud-config
+hostname: testcabin
+users:
+  - name: claude
+    shell: /bin/bash
+    sudo: "ALL=(ALL) NOPASSWD:ALL"
+    lock_passwd: true
+    ssh_authorized_keys:
+      - "@SSH_KEY@"
+runcmd:
+  - [sh, -c, "mkdir -p /run/seed; mount -o ro LABEL=CIDATA /run/seed || mount -o ro LABEL=cidata /run/seed"]
+  - [sh, -c, "bash /run/seed/setup.sh > /dev/ttyS0 2>&1; sync; poweroff"]

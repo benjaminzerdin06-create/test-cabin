@@ -2,3 +2,6 @@
 
 pub mod config;
 pub mod doctor;
+pub mod qmp;
+pub mod ssh;
+pub mod vm;
