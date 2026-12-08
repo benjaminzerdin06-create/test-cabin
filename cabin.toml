@@ -26,14 +26,14 @@ run = "exec target/release/juxable-app"
 
 [apps.cutwish]
 repo = "benjaminzerdin06-create/cutwish"
-app_mb = 1500
+app_mb = 950
 build = "npm ci; npx tauri build --no-bundle"
 files = ["target/release/cutwish"]
 run = "exec target/release/cutwish --automation"
 
 [apps.ai-workplace]
 path = 'X:\AIWorkSpace'
-app_mb = 500
+app_mb = 800
 build = "python3 scripts/build_backend.py; cd frontend; npm ci; npx tauri build --no-bundle"
 files = ["frontend/src-tauri/target/release/ai-workplace", "frontend/src-tauri/target/release/aiw-backend"]
 run = "exec frontend/src-tauri/target/release/ai-workplace"

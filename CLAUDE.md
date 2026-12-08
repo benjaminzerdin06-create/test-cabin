@@ -1,0 +1,35 @@
+# Testing apps with Test Cabin
+
+Use `target\release\cabin.exe` (build it with `cargo build --release`). It runs
+apps in a Linux VM with a virtual mouse and keyboard. Add `--json` for
+machine-readable output. Commands and settings: [README.md](README.md) and
+[cabin.toml](cabin.toml).
+
+A typical test:
+
+```bash
+cabin build juxable          # only after the source changed; the VM must be off
+cabin reset                  # start from a clean system
+cabin up --app juxable       # RAM comes from cabin.toml
+cabin open juxable
+cabin windows                # wait until the app's window is listed
+cabin screenshot shot.png    # look, then act on what you see
+cabin click 617 390
+cabin type "hello"; cabin key enter
+cabin logs juxable; cabin ps # errors and exit codes
+cabin down                   # gives the RAM back
+```
+
+- Coordinates are screenshot pixels. Take a new screenshot after each step that
+  changes the screen.
+- You have root in the VM: `cabin exec "sudo apt-get install -y PACKAGE"`.
+  `cabin reset` undoes everything.
+- Windows-only bugs do not show up here.
+- Never put passwords, keys or logins in the VM.
+
+# Changing Test Cabin
+
+Work on a branch and open a pull request. Run `cargo fmt --all`,
+`cargo clippy --workspace --all-targets -- -D warnings` and
+`cargo test --workspace` first. Before every merge, tell the owner briefly what
+it contains, why, and how it helps the tool, then wait for their OK.
