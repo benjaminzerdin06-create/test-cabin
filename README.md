@@ -15,6 +15,8 @@ with a virtual mouse and keyboard, without touching the PC's real input.
 | `cabin reset` | Throws away every change since setup |
 | `cabin status` | Shows whether the VM is running and the RAM in use |
 | `cabin exec "free -h"` | Runs a command inside the VM |
+| `cabin build juxable` | Builds an app inside the VM, which must be off |
+| `cabin open juxable` | Copies the built app into the running VM and starts it |
 | `cabin launch NAME "COMMAND"` | Starts an app on the VM's screen |
 | `cabin ps`, `logs NAME`, `kill NAME` | Shows, reads or stops launched apps |
 | `cabin windows` | Lists the open windows and their positions |

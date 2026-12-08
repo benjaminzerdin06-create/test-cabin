@@ -14,6 +14,12 @@ apt_install xserver-xorg-core xserver-xorg-input-libinput xserver-xorg-legacy \
   xinit xauth x11-xserver-utils x11-utils openbox xterm xdotool dbus-user-session fonts-dejavu-core \
   systemd-zram-generator ca-certificates curl git rsync less nano man-db
 
+# What the apps need to run: browser engines, media codecs, sound and emoji.
+apt_install libwebkit2gtk-4.1-0 libayatana-appindicator3-1 chromium at-spi2-core \
+  ffmpeg gstreamer1.0-plugins-good gstreamer1.0-libav gstreamer1.0-alsa \
+  alsa-utils fonts-noto-color-emoji fonts-liberation
+usermod -aG audio,video claude
+
 cat > /etc/X11/Xwrapper.config <<'X'
 allowed_users=anybody
 needs_root_rights=yes

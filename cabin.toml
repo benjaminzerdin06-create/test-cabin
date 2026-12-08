@@ -2,25 +2,50 @@
 
 [vm]
 cores = 2
+build_cores = 8
 base_mb = 300   # RAM for Debian itself
 build_mb = 4096 # RAM while compiling an app, only for the build
 disk_gb = 20    # upper limit; the disk file only grows as it fills
 width = 1280
 height = 800
 
-# app_mb values are estimates until each app has been measured in the VM.
+# For each app:
+#   path or repo  where the source comes from: a folder on this PC, or GitHub
+#   app_mb        RAM the app needs on top of Debian
+#   build         shell commands that build it, run in its source folder
+#   files         what to keep from the build
+#   run           how to start it from those files
+#   exclude       source folders the build does not need
+
 [apps.juxable]
-repo = "benjaminzerdin06-create/juxable"
+path = 'X:\JUXABLE'
 app_mb = 450
+build = "cd app; npm ci; npx tauri build --no-bundle"
+files = ["target/release/juxable-app"]
+run = "exec target/release/juxable-app"
 
 [apps.cutwish]
 repo = "benjaminzerdin06-create/cutwish"
 app_mb = 1500
+build = "npm ci; npx tauri build --no-bundle"
+files = ["target/release/cutwish"]
+run = "exec target/release/cutwish --automation"
 
 [apps.ai-workplace]
-repo = "benjaminzerdin06-create/ai-workplace"
+path = 'X:\AIWorkSpace'
 app_mb = 500
+build = "python3 scripts/build_backend.py; cd frontend; npm ci; npx tauri build --no-bundle"
+files = ["frontend/src-tauri/target/release/ai-workplace", "frontend/src-tauri/target/release/aiw-backend"]
+run = "exec frontend/src-tauri/target/release/ai-workplace"
+exclude = ["gta6-clipping"]
 
 [apps.findingtrail]
 path = 'X:\FindingTrail'
 app_mb = 1200
+build = "npm ci; npm run build; rm -rf .next/cache .next/dev; cp \"$(command -v node)\" node"
+files = [".next", "node_modules", "package.json", "next.config.ts", "node"]
+run = """
+./node node_modules/next/dist/bin/next start --hostname 127.0.0.1 &
+curl -s --retry 60 --retry-delay 1 --retry-connrefused -o /dev/null http://127.0.0.1:3000
+exec chromium --no-first-run --password-store=basic --start-maximized --app=http://127.0.0.1:3000
+"""
