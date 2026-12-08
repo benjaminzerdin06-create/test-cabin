@@ -4,7 +4,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, ensure};
-use cabin_core::{config, config::Config, doctor, ssh, vm::Vm};
+use cabin_core::input::Point;
+use cabin_core::{apps, config, config::Config, doctor, ssh, vm::Vm};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 
@@ -51,6 +52,56 @@ enum Cmd {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
+    /// Start an app on the VM's screen, like `cabin launch editor "xterm -e nano"`.
+    Launch {
+        name: String,
+        /// A shell command line.
+        command: String,
+    },
+    /// List launched apps with their state and exit code.
+    Ps,
+    /// Print what a launched app wrote.
+    Logs {
+        name: String,
+        #[arg(long, default_value_t = 200)]
+        lines: u32,
+    },
+    /// Stop a launched app and everything it started.
+    Kill { name: String },
+    /// List the windows on the VM's screen.
+    Windows,
+    /// Save a PNG of the VM's screen.
+    Screenshot { file: PathBuf },
+    /// Move the virtual mouse.
+    Move { x: u32, y: u32 },
+    /// Click with the virtual mouse.
+    Click {
+        x: u32,
+        y: u32,
+        #[arg(long, default_value = "left", value_parser = ["left", "middle", "right"])]
+        button: String,
+        /// 2 for a double click.
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=3))]
+        times: u32,
+    },
+    /// Drag from one point to another with the left button.
+    Drag {
+        x: u32,
+        y: u32,
+        to_x: u32,
+        to_y: u32,
+    },
+    /// Turn the wheel: positive scrolls down, negative up.
+    Scroll {
+        x: u32,
+        y: u32,
+        #[arg(allow_negative_numbers = true, value_parser = clap::value_parser!(i32).range(-100..=100))]
+        notches: i32,
+    },
+    /// Press a key or combination, like `ctrl+s` or `enter`.
+    Key { combo: String },
+    /// Type text as on a US keyboard.
+    Type { text: String },
 }
 
 #[derive(clap::Args)]
@@ -186,8 +237,84 @@ fn run(cli: Cli) -> Result<u8> {
             );
             return Ok(u8::try_from(code).unwrap_or(255));
         }
+        Cmd::Launch { name, command } => {
+            let script = apps::launch(&name, &command)?;
+            Vm::new(&home, config)?.output(&script)?;
+            say(json!({ "ok": true }), &format!("Started {name}."));
+        }
+        Cmd::Kill { name } => {
+            Vm::new(&home, config)?.output(&apps::stop(&name)?)?;
+            say(json!({ "ok": true }), &format!("Stopped {name}."));
+        }
+        Cmd::Logs { name, lines } => {
+            let text = Vm::new(&home, config)?.output(&apps::logs(&name, lines)?)?;
+            say(json!({ "log": text }), text.trim_end());
+        }
+        Cmd::Ps => {
+            let text = Vm::new(&home, config)?.output(apps::LIST)?;
+            let list = rows(&text, ["name", "state", "exit_code"]);
+            say(json!({ "apps": list }), text.trim_end());
+        }
+        Cmd::Windows => {
+            let text = Vm::new(&home, config)?.output(apps::WINDOWS)?;
+            let list = rows(&text, ["id", "x", "y", "width", "height", "title"]);
+            say(json!({ "windows": list }), text.trim_end());
+        }
+        Cmd::Screenshot { file } => {
+            Vm::new(&home, config)?.input()?.screenshot(&file)?;
+            let file = std::path::absolute(file)?;
+            say(json!({ "file": file }), &file.display().to_string());
+        }
+        Cmd::Move { x, y } => {
+            Vm::new(&home, config)?.input()?.move_to(Point { x, y })?;
+            say(json!({ "ok": true }), "Moved.");
+        }
+        Cmd::Click {
+            x,
+            y,
+            button,
+            times,
+        } => {
+            let mut input = Vm::new(&home, config)?.input()?;
+            input.click(Point { x, y }, &button, times)?;
+            say(json!({ "ok": true }), "Clicked.");
+        }
+        Cmd::Drag { x, y, to_x, to_y } => {
+            let mut input = Vm::new(&home, config)?.input()?;
+            input.drag(Point { x, y }, Point { x: to_x, y: to_y })?;
+            say(json!({ "ok": true }), "Dragged.");
+        }
+        Cmd::Scroll { x, y, notches } => {
+            let mut input = Vm::new(&home, config)?.input()?;
+            input.scroll(Point { x, y }, notches)?;
+            say(json!({ "ok": true }), "Scrolled.");
+        }
+        Cmd::Key { combo } => {
+            Vm::new(&home, config)?.input()?.key(&combo)?;
+            say(json!({ "ok": true }), "Pressed.");
+        }
+        Cmd::Type { text } => {
+            Vm::new(&home, config)?.input()?.type_text(&text)?;
+            say(json!({ "ok": true }), "Typed.");
+        }
     }
     Ok(0)
+}
+
+/// Turns lines of space-separated values into objects. The last value may
+/// contain spaces, and numbers become JSON numbers.
+fn rows<const N: usize>(text: &str, names: [&str; N]) -> Vec<Value> {
+    text.lines()
+        .map(|line| {
+            let values = line.splitn(N, ' ');
+            let row = names.iter().zip(values).map(|(name, value)| {
+                let number = value.parse::<i64>().ok().filter(|_| *name != "title");
+                let value = number.map_or_else(|| json!(value), |n| json!(n));
+                ((*name).to_owned(), value)
+            });
+            Value::Object(row.collect())
+        })
+        .collect()
 }
 
 /// Looks upward from the current folder, then from where cabin.exe is.
