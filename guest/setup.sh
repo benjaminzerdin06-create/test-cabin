@@ -2,16 +2,16 @@
 # Turns the stock Debian cloud image into the Test Cabin base. Runs once.
 set -euxo pipefail
 export DEBIAN_FRONTEND=noninteractive
-apt_install() { apt-get install -y --no-install-recommends "$@"; }
+apt_install() { apt-get install -qy --no-install-recommends "$@"; }
 
-apt-get update
+apt-get update -q
 # The cloud kernel has no graphics or input drivers, so use the normal one.
 apt_install linux-image-amd64
 echo "linux-base linux-base/removing-running-kernel boolean false" | debconf-set-selections
-apt-get purge -y 'linux-image-cloud-amd64' 'linux-image-.*-cloud-amd64'
+apt-get purge -qy 'linux-image-cloud-amd64' 'linux-image-.*-cloud-amd64'
 
 apt_install xserver-xorg-core xserver-xorg-input-libinput xserver-xorg-legacy \
-  xinit xauth x11-xserver-utils openbox xterm xdotool dbus-x11 fonts-dejavu-core \
+  xinit xauth x11-xserver-utils openbox xterm xdotool dbus-user-session fonts-dejavu-core \
   systemd-zram-generator ca-certificates curl git rsync less nano man-db
 
 cat > /etc/X11/Xwrapper.config <<'X'
@@ -51,6 +51,7 @@ systemctl enable cabin-desktop.service
 printf '[zram0]\nzram-size = ram / 2\n' > /etc/systemd/zram-generator.conf
 
 # Background jobs would make test results and RAM numbers jumpy.
+apt-get purge -qy unattended-upgrades
 systemctl disable apt-daily.timer apt-daily-upgrade.timer man-db.timer || true
 mkdir -p /etc/systemd/journald.conf.d
 printf '[Journal]\nStorage=volatile\nRuntimeMaxUse=16M\n' > /etc/systemd/journald.conf.d/cabin.conf
