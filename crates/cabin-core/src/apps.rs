@@ -54,11 +54,12 @@ pub const LIST: &str = "for u in $(systemctl --user list-units --all --plain --n
     n=${u#cabin-}; echo \"${n%.service} $(systemctl --user show -P SubState $u) \
     $(systemctl --user show -P ExecMainStatus $u)\"; done";
 
-/// Prints one `id x y width height title` line per visible window.
+/// Prints one `id x y width height title` line per visible window, without its
+/// frame. Not xdotool's own position, which counts the title bar twice.
 pub const WINDOWS: &str = "export DISPLAY=:0; \
     for w in $(xdotool search --onlyvisible --name '.+' 2>/dev/null); do \
-    eval \"$(xdotool getwindowgeometry --shell $w)\"; \
-    echo \"$w $X $Y $WIDTH $HEIGHT $(xdotool getwindowname $w)\"; done";
+    g=$(xwininfo -id $w | awk '/Absolute|Width:|Height:/ { printf \"%s \", $NF }'); \
+    echo \"$w $g$(xdotool getwindowname $w)\"; done";
 
 #[cfg(test)]
 mod tests {
