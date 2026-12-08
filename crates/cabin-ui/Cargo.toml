@@ -1,0 +1,17 @@
+[package]
+name = "cabin-ui"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "test-cabin"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+cabin-core = { path = "../cabin-core" }
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow"] }
+
+[lints]
+workspace = true

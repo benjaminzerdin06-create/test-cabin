@@ -1,9 +1,10 @@
 //! Checks that this PC has what the VM needs.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use serde::Serialize;
+
+use crate::process;
 
 pub const QEMU_EXE: &str = "qemu-system-x86_64.exe";
 pub const DEBIAN_IMAGE: &str = "debian-13-genericcloud-amd64.qcow2";
@@ -54,7 +55,7 @@ pub fn find_qemu(home: &Path) -> Option<PathBuf> {
 
 fn hypervisor_enabled() -> bool {
     // InstallState 1 means enabled. This query does not need admin rights.
-    Command::new("powershell.exe")
+    process::command("powershell.exe")
         .args([
             "-NoProfile",
             "-NonInteractive",

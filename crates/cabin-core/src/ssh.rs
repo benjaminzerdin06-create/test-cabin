@@ -1,9 +1,12 @@
 //! Runs commands inside the VM over SSH, using the client built into Windows.
 
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, ensure};
+
+use crate::process;
 
 pub const USER: &str = "claude";
 
@@ -15,7 +18,7 @@ fn tool(name: &str) -> PathBuf {
 /// Creates the key that only this Test Cabin uses, and returns its public half.
 pub fn ensure_key(key: &Path) -> Result<String> {
     if !key.exists() {
-        let status = Command::new(tool("ssh-keygen.exe"))
+        let status = process::command(tool("ssh-keygen.exe"))
             .args(["-q", "-t", "ed25519", "-N", "", "-C", "test-cabin", "-f"])
             .arg(key)
             .stdin(Stdio::null())
@@ -24,7 +27,7 @@ pub fn ensure_key(key: &Path) -> Result<String> {
         ensure!(status.success(), "ssh-keygen failed");
         // ssh refuses keys that other Windows users could read.
         let user = std::env::var("USERNAME").context("USERNAME is not set")?;
-        let status = Command::new("icacls.exe")
+        let status = process::command("icacls.exe")
             .arg(key)
             .args(["/inheritance:r", "/grant:r"])
             .arg(format!("{user}:F"))
@@ -38,10 +41,29 @@ pub fn ensure_key(key: &Path) -> Result<String> {
 
 /// An ssh command that runs `script` in the VM's shell.
 pub fn command(key: &Path, port: u16, script: &str) -> Command {
+    let mut command = process::command(tool("ssh.exe"));
+    connect(&mut command, key, port);
+    command.args(["-T", &format!("{USER}@127.0.0.1"), script]);
+    command
+}
+
+/// Opens an interactive shell in a new console window.
+pub fn terminal(key: &Path, port: u16) -> Result<()> {
+    const CREATE_NEW_CONSOLE: u32 = 0x10;
     let mut command = Command::new(tool("ssh.exe"));
+    connect(&mut command, key, port);
+    command
+        .args(["-t", &format!("{USER}@127.0.0.1")])
+        .creation_flags(CREATE_NEW_CONSOLE)
+        .spawn()
+        .context("could not open a terminal")?;
+    Ok(())
+}
+
+fn connect(command: &mut Command, key: &Path, port: u16) {
     command
         // Ignore the user's own SSH settings, keys and agent.
-        .args(["-F", "none", "-T", "-q", "-p", &port.to_string()])
+        .args(["-F", "none", "-q", "-p", &port.to_string()])
         .arg("-i")
         .arg(key);
     for option in [
@@ -57,8 +79,6 @@ pub fn command(key: &Path, port: u16, script: &str) -> Command {
     ] {
         command.args(["-o", option]);
     }
-    command.arg(format!("{USER}@127.0.0.1")).arg(script);
-    command
 }
 
 /// One argument is a shell script. Several are a program and its arguments.

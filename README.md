@@ -30,6 +30,13 @@ with a virtual mouse and keyboard, without touching the PC's real input.
 Add `--json` to any command for output a script can read. Settings are in
 `cabin.toml`.
 
+## Window
+
+`target\release\test-cabin.exe` shows the VM's live screen, what Claude is
+doing, test results, snapshots and settings. **STOP CLAUDE** blocks Claude's
+next commands until you press Resume. **Take over** lets you use the VM
+yourself.
+
 ## How isolated is it?
 
 The VM cannot see the PC's files, and its window-less screen never receives the
