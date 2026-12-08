@@ -1,0 +1,25 @@
+# Test Cabin settings. VM disks and logs live in .cabin/ next to this file.
+
+[vm]
+cores = 2
+base_mb = 300   # RAM for Debian itself
+build_mb = 4096 # RAM while compiling an app, only for the build
+width = 1280
+height = 800
+
+# app_mb values are estimates until each app has been measured in the VM.
+[apps.juxable]
+repo = "benjaminzerdin06-create/juxable"
+app_mb = 450
+
+[apps.cutwish]
+repo = "benjaminzerdin06-create/cutwish"
+app_mb = 1500
+
+[apps.ai-workplace]
+repo = "benjaminzerdin06-create/ai-workplace"
+app_mb = 500
+
+[apps.findingtrail]
+path = 'X:\FindingTrail'
+app_mb = 1200
