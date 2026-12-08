@@ -6,12 +6,13 @@ mod worker;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::Sender;
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use cabin_core::config::{self, Config};
 use cabin_core::input::Point;
 use cabin_core::report::Kind;
-use cabin_core::vm::{Disk, State};
+use cabin_core::vm::{Disk, State, Vm};
 use cabin_core::{control, process};
 use eframe::egui::{self, Color32, RichText};
 
@@ -32,7 +33,7 @@ fn main() -> eframe::Result {
             .with_min_inner_size([860.0, 520.0]),
         ..Default::default()
     };
-    eframe::run_native(
+    let result = eframe::run_native(
         "Test Cabin",
         options,
         Box::new(|cc| {
@@ -40,7 +41,26 @@ fn main() -> eframe::Result {
             let home = locate_home().ok_or("cabin.toml was not found next to Test Cabin")?;
             Ok(Box::new(Window::new(home, &cc.egui_ctx)?))
         }),
-    )
+    );
+    // The window is gone by now, so the owner does not have to wait for this.
+    stop_vm();
+    result
+}
+
+/// Closing the window also turns the VM off, so nothing keeps running.
+fn stop_vm() {
+    let Some(vm) = locate_home().and_then(|home| {
+        Config::load(&home)
+            .and_then(|config| Vm::new(&home, config))
+            .ok()
+    }) else {
+        return;
+    };
+    // Fails while the VM is just being started or stopped, so try again.
+    let start = Instant::now();
+    while vm.down().is_err() && start.elapsed() < Duration::from_secs(30) {
+        thread::sleep(Duration::from_millis(300));
+    }
 }
 
 fn locate_home() -> Option<PathBuf> {

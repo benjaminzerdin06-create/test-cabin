@@ -35,7 +35,7 @@ Add `--json` to any command for output a script can read. Settings are in
 `target\release\test-cabin.exe` shows the VM's live screen, what Claude is
 doing, test results, snapshots and settings. **STOP CLAUDE** blocks Claude's
 next commands until you press Resume. **Take over** lets you use the VM
-yourself.
+yourself. Closing the window also turns the VM off, even if Claude is using it.
 
 ## How isolated is it?
 
