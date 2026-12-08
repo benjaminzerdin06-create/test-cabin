@@ -17,7 +17,8 @@ use uds_windows::UnixStream;
 use crate::config::Config;
 use crate::input::Input;
 use crate::qmp::Qmp;
-use crate::{doctor, ssh};
+use crate::screen::Screen;
+use crate::{doctor, process, ssh};
 
 const SETUP_DONE: &str = "CABIN-SETUP-OK";
 const SETUP_RAM_MB: u32 = 1536;
@@ -41,6 +42,8 @@ pub struct State {
     pub disk: Disk,
     /// Whether the internet link is plugged in.
     pub online: bool,
+    pub width: u32,
+    pub height: u32,
 }
 
 pub struct Vm {
@@ -138,11 +141,32 @@ impl Vm {
 
     /// The VM's virtual screen, mouse and keyboard.
     pub fn input(&self) -> Result<Input<UnixStream>> {
+        self.input_on("qmp.sock")
+    }
+
+    /// The same for the window, which has its own line to QEMU so that it
+    /// never keeps Claude's commands waiting.
+    pub fn window_input(&self) -> Result<Input<UnixStream>> {
+        self.input_on("window.sock")
+    }
+
+    fn input_on(&self, socket: &str) -> Result<Input<UnixStream>> {
+        let state = self.state()?;
         Ok(Input {
-            qmp: self.qmp()?,
-            width: self.config.vm.width,
-            height: self.config.vm.height,
+            qmp: Qmp::connect(&self.run_file(socket))?,
+            width: state.width,
+            height: state.height,
         })
+    }
+
+    /// The VM's live picture.
+    pub fn screen(&self) -> Result<Screen<UnixStream>> {
+        Screen::connect(UnixStream::connect(self.run_file("screen.sock"))?)
+    }
+
+    /// Opens a Linux terminal in a new window on the PC.
+    pub fn open_terminal(&self) -> Result<()> {
+        ssh::terminal(&self.key(), self.state()?.ssh_port)
     }
 
     /// Plugs the VM's internet link in or out. Control commands keep working.
@@ -234,6 +258,8 @@ impl Vm {
             ssh_port: free_port()?,
             disk,
             online: true,
+            width: self.config.vm.width,
+            height: self.config.vm.height,
         };
         fs::write(self.run_file("state.json"), serde_json::to_vec(&state)?)?;
         self.launch(&Launch {
@@ -315,7 +341,7 @@ impl Vm {
     }
 
     fn qemu_img(&self, args: &[&str], paths: &[&Path]) -> Result<()> {
-        let out = Command::new(self.qemu.with_file_name("qemu-img.exe"))
+        let out = process::command(self.qemu.with_file_name("qemu-img.exe"))
             .args(args)
             .args(paths)
             .output()?;
@@ -326,7 +352,9 @@ impl Vm {
 
     fn launch(&self, launch: &Launch) -> Result<()> {
         let log = self.run_file("qemu.log");
-        remove(&self.run_file("qmp.sock"))?;
+        for socket in ["qmp.sock", "window.sock", "screen.sock"] {
+            remove(&self.run_file(socket))?;
+        }
         remove(&self.serial())?;
         let args: Vec<_> = self
             .qemu_args(launch)
@@ -341,9 +369,11 @@ impl Vm {
         );
         // Started through Windows itself rather than as a child process, so the
         // VM keeps running, without a window, after this command ends.
-        let out = Command::new("powershell.exe")
+        let out = process::command("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-Command", START_SCRIPT])
             .env("CABIN_LINE", line)
+            // QEMU looks for some of its files here first.
+            .env("CABIN_DIR", self.dir.join("run"))
             .output()?;
         let error = String::from_utf8_lossy(&out.stderr);
         ensure!(
@@ -372,8 +402,10 @@ impl Vm {
         add("-cpu", "max");
         add("-m", &format!("{}M", launch.ram_mb));
         add("-smp", &launch.cores.to_string());
-        // No window: the PC's real mouse and keyboard never reach the VM.
-        add("-display", "none");
+        // No window: the PC's real mouse and keyboard do not reach the VM. The
+        // picture is only offered through a socket file on this PC.
+        let picture = option_path(&self.run_file("screen.sock"));
+        add("-display", &format!("vnc=unix:{picture}"));
         let screen = format!("virtio-vga,xres={},yres={}", vm.width, vm.height);
         add("-device", &screen);
         add("-device", "virtio-keyboard-pci");
@@ -407,8 +439,10 @@ impl Vm {
             );
         }
         add("-serial", &format!("file:{}", option_path(&self.serial())));
-        let socket = option_path(&self.run_file("qmp.sock"));
-        add("-qmp", &format!("unix:{socket},server=on,wait=off"));
+        for socket in ["qmp.sock", "window.sock"] {
+            let socket = option_path(&self.run_file(socket));
+            add("-qmp", &format!("unix:{socket},server=on,wait=off"));
+        }
         args.extend(["-nodefaults".to_owned(), "-no-user-config".to_owned()]);
         args
     }
@@ -418,7 +452,7 @@ const START_SCRIPT: &str = "$ErrorActionPreference = 'Stop'; \
     $s = New-CimInstance -ClientOnly -ClassName Win32_ProcessStartup \
       -Property @{ ShowWindow = [uint16]0 }; \
     $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create \
-      -Arguments @{ CommandLine = $env:CABIN_LINE; ProcessStartupInformation = $s }; \
+      -Arguments @{ CommandLine = $env:CABIN_LINE; CurrentDirectory = $env:CABIN_DIR; ProcessStartupInformation = $s }; \
     if ($r.ReturnValue -ne 0) { throw \"Windows error $($r.ReturnValue)\" }";
 
 /// QEMU splits options at commas, and a doubled comma stands for a real one.
@@ -461,7 +495,7 @@ mod tests {
             })
             .join(" ");
         assert!(args.contains("-m 768M"));
-        assert!(args.contains("-display none"));
+        assert!(args.contains("-display vnc=unix:"));
         assert!(args.contains("restrict=on,hostfwd=tcp:127.0.0.1:5000-:22"));
         assert!(args.contains(r"file=X:\a,,b\work.qcow2,"));
         assert!(!args.contains("vvfat"));

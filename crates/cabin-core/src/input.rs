@@ -46,6 +46,11 @@ impl<S: Read + Write> Input<S> {
         ]))
     }
 
+    /// Presses or lets go of a button where the mouse is.
+    pub fn button(&mut self, button: &str, down: bool) -> Result<()> {
+        self.send(json!([button_event(button, down)]))
+    }
+
     /// `button` is left, middle or right.
     pub fn click(&mut self, at: Point, button: &str, times: u32) -> Result<()> {
         self.move_to(at)?;

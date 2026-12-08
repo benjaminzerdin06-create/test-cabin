@@ -104,6 +104,30 @@ impl Config {
     }
 }
 
+/// Changes one number in `cabin.toml` and keeps its comments.
+pub fn set_number(home: &Path, keys: &[&str], value: u32) -> Result<Config> {
+    let file = home.join(FILE_NAME);
+    let text = replace_number(&std::fs::read_to_string(&file)?, keys, value)?;
+    let config = Config::parse(&text)?;
+    std::fs::write(file, text)?;
+    Ok(config)
+}
+
+fn replace_number(text: &str, keys: &[&str], value: u32) -> Result<String> {
+    let mut doc: toml_edit::DocumentMut = text.parse()?;
+    let mut item = doc.as_item_mut();
+    for key in keys {
+        item = item
+            .get_mut(key)
+            .with_context(|| format!("{key} is not in {FILE_NAME}"))?;
+    }
+    let old = item.as_value_mut().context("not a number")?;
+    let decor = old.decor().clone();
+    *old = i64::from(value).into();
+    *old.decor_mut() = decor;
+    Ok(doc.to_string())
+}
+
 /// Finds the closest folder at or above `start` that holds `cabin.toml`.
 pub fn find_home(start: &Path) -> Option<PathBuf> {
     start
@@ -138,6 +162,15 @@ mod tests {
             assert_ne!(text, REAL, "{from} is not in cabin.toml");
             assert!(Config::parse(&text).is_err(), "{to} should be rejected");
         }
+    }
+
+    #[test]
+    fn changing_a_number_keeps_the_rest() {
+        let text = replace_number(REAL, &["apps", "juxable", "app_mb"], 451).unwrap();
+        assert_eq!(text, REAL.replacen("app_mb = 450", "app_mb = 451", 1));
+        let text = replace_number(REAL, &["vm", "base_mb"], 301).unwrap();
+        assert_eq!(text, REAL.replacen("base_mb = 300", "base_mb = 301", 1));
+        assert!(replace_number(REAL, &["vm", "nothing"], 1).is_err());
     }
 
     #[test]

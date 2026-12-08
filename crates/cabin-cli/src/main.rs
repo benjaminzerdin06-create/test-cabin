@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, ensure};
 use cabin_core::input::Point;
 use cabin_core::report::{Kind, Reports};
-use cabin_core::{apps, config, config::Config, doctor, ssh, vm::Disk, vm::Vm};
+use cabin_core::{apps, config, config::Config, control, doctor, ssh, vm::Disk, vm::Vm};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 
@@ -182,11 +182,16 @@ fn main() -> ExitCode {
     let json = cli.json;
     let action = cli.command.is_action();
     let home = cli.home.clone().or_else(locate_home);
-    let result = run(cli);
-    if let Some(home) = home.filter(|_| action) {
+    let home = home.filter(|_| action);
+    let args: Vec<_> = std::env::args().skip(1).filter(|a| a != "--json").collect();
+    let allowed = home.as_deref().map_or(Ok(()), control::ensure_allowed);
+    if let (Some(home), Ok(())) = (&home, &allowed) {
+        control::note_action(home, &args.join(" "));
+    }
+    let result = allowed.and_then(|()| run(cli));
+    if let Some(home) = home {
         let reports = Reports::new(&home);
         if reports.active().is_some() {
-            let args: Vec<_> = std::env::args().skip(1).filter(|a| a != "--json").collect();
             let ok = matches!(result, Ok(0));
             if let Err(error) = reports.add(Kind::Action, &args.join(" "), ok, None) {
                 eprintln!("could not add this to the test report: {error:#}");

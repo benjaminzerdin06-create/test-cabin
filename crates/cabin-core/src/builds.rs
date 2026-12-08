@@ -6,12 +6,13 @@
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::apps;
 use crate::config::App;
+use crate::process;
 use crate::ssh::quote;
 use crate::vm::{Disk, Vm};
 
@@ -129,7 +130,7 @@ impl Vm {
             git(&copy, &["reset", "-q", "--hard", "FETCH_HEAD"])?;
             git(&copy, &["clean", "-qfd"])?;
         } else {
-            let status = Command::new("gh")
+            let status = process::command("gh")
                 .args(["repo", "clone", repo])
                 .arg(&copy)
                 .args(["--", "-q", "--depth=1"])
@@ -176,7 +177,7 @@ impl Vm {
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let out = Command::new("git")
+    let out = process::command("git")
         .arg("-C")
         .arg(dir)
         .args(args)

@@ -27,6 +27,8 @@ cabin down                   # gives the RAM back
   changes the screen.
 - You have root in the VM: `cabin exec "sudo apt-get install -y PACKAGE"`.
   `cabin reset` undoes everything.
+- If a command says the owner paused Claude, stop and tell them. Never remove
+  the pause yourself.
 - Windows-only bugs do not show up here.
 - Never put passwords, keys or logins in the VM.
 

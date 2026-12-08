@@ -10,6 +10,7 @@ serde.workspace = true
 serde_json.workspace = true
 tar = { version = "0.4.46", default-features = false }
 toml.workspace = true
+toml_edit = "0.25.21"
 uds_windows = "1.2.1"
 
 [lints]
