@@ -14,6 +14,9 @@ with a virtual mouse and keyboard, without touching the PC's real input.
 | `cabin down` | Shuts the VM down |
 | `cabin reset` | Throws away every change since setup |
 | `cabin status` | Shows whether the VM is running and the RAM in use |
+| `cabin network off` | Unplugs the VM's internet, or `on` to plug it back in |
+| `cabin snapshot save NAME` | Saves the VM's disk; also `list`, `restore` and `delete` |
+| `cabin test start NAME`, `check`, `finish` | Records a test and writes a report with screenshots |
 | `cabin exec "free -h"` | Runs a command inside the VM |
 | `cabin build juxable` | Builds an app inside the VM, which must be off |
 | `cabin open juxable` | Copies the built app into the running VM and starts it |
