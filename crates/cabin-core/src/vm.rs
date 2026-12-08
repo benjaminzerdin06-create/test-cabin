@@ -22,18 +22,29 @@ use crate::{doctor, ssh};
 const SETUP_DONE: &str = "CABIN-SETUP-OK";
 const SETUP_RAM_MB: u32 = 1536;
 
+/// Which disk the VM runs on. Both are layers on top of the same base.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Disk {
+    /// The clean system that apps are tested on.
+    Work,
+    /// Has compilers and build caches. A reset does not touch it.
+    Build,
+}
+
 /// How the running VM was started.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct State {
     pub ram_mb: u32,
     pub cores: u32,
     pub ssh_port: u16,
+    pub disk: Disk,
 }
 
 pub struct Vm {
-    dir: PathBuf,
+    pub(crate) dir: PathBuf,
     qemu: PathBuf,
-    config: Config,
+    pub(crate) config: Config,
     /// Emulate the CPU instead of using the Windows hypervisor. Very slow.
     pub emulate: bool,
 }
@@ -42,6 +53,7 @@ struct Launch<'a> {
     disk: &'a Path,
     seed: Option<&'a Path>,
     ram_mb: u32,
+    cores: u32,
     ssh_port: u16,
 }
 
@@ -61,8 +73,11 @@ impl Vm {
     fn base(&self) -> PathBuf {
         self.dir.join("base.qcow2")
     }
-    fn work(&self) -> PathBuf {
-        self.dir.join("work.qcow2")
+    fn disk(&self, disk: Disk) -> PathBuf {
+        self.dir.join(match disk {
+            Disk::Work => "work.qcow2",
+            Disk::Build => "build.qcow2",
+        })
     }
     fn key(&self) -> PathBuf {
         self.dir.join("ssh-key")
@@ -159,6 +174,7 @@ impl Vm {
             disk: &building,
             seed: Some(&seed),
             ram_mb: SETUP_RAM_MB,
+            cores: self.config.vm.cores,
             ssh_port: free_port()?,
         })?;
 
@@ -177,30 +193,37 @@ impl Vm {
         // Copying drops the space that setup freed again.
         let compact = self.dir.join("base.new.qcow2");
         self.qemu_img(&["convert", "-O", "qcow2"], &[&building, &compact])?;
-        remove(&self.work())?;
+        // Layers only fit the base they were made on.
+        remove(&self.disk(Disk::Work))?;
+        remove(&self.disk(Disk::Build))?;
         fs::rename(&compact, self.base())?;
         remove(&building)?;
-        self.new_work_disk()
+        self.new_disk(Disk::Work)
     }
 
     /// Starts the VM and waits until it accepts commands.
-    pub fn up(&self, ram_mb: u32) -> Result<State> {
+    pub fn up(&self, ram_mb: u32, disk: Disk) -> Result<State> {
         let lock = self.lock()?;
         ensure!(!self.is_running(), "the VM is already running");
         ensure!(self.base().is_file(), "run `cabin setup` first");
-        if !self.work().is_file() {
-            self.new_work_disk()?;
+        if !self.disk(disk).is_file() {
+            self.new_disk(disk)?;
         }
         let state = State {
             ram_mb,
-            cores: self.config.vm.cores,
+            cores: match disk {
+                Disk::Work => self.config.vm.cores,
+                Disk::Build => self.config.vm.build_cores,
+            },
             ssh_port: free_port()?,
+            disk,
         };
         fs::write(self.run_file("state.json"), serde_json::to_vec(&state)?)?;
         self.launch(&Launch {
-            disk: &self.work(),
+            disk: &self.disk(disk),
             seed: None,
             ram_mb,
+            cores: state.cores,
             ssh_port: state.ssh_port,
         })?;
         drop(lock);
@@ -243,7 +266,7 @@ impl Vm {
         if self.is_running() {
             self.kill()?;
         }
-        self.new_work_disk()
+        self.new_disk(Disk::Work)
     }
 
     fn kill(&self) -> Result<()> {
@@ -267,10 +290,11 @@ impl Vm {
         false
     }
 
-    fn new_work_disk(&self) -> Result<()> {
-        remove(&self.work())?;
+    fn new_disk(&self, disk: Disk) -> Result<()> {
+        let file = self.disk(disk);
+        remove(&file)?;
         let overlay = ["create", "-q", "-f", "qcow2", "-F", "qcow2", "-b"];
-        self.qemu_img(&overlay, &[Path::new("base.qcow2"), &self.work()])
+        self.qemu_img(&overlay, &[Path::new("base.qcow2"), &file])
     }
 
     fn qemu_img(&self, args: &[&str], paths: &[&Path]) -> Result<()> {
@@ -330,7 +354,7 @@ impl Vm {
         add("-accel", if self.emulate { "tcg" } else { "whpx" });
         add("-cpu", "max");
         add("-m", &format!("{}M", launch.ram_mb));
-        add("-smp", &vm.cores.to_string());
+        add("-smp", &launch.cores.to_string());
         // No window: the PC's real mouse and keyboard never reach the VM.
         add("-display", "none");
         let screen = format!("virtio-vga,xres={},yres={}", vm.width, vm.height);
@@ -338,6 +362,10 @@ impl Vm {
         add("-device", "virtio-keyboard-pci");
         add("-device", "virtio-tablet-pci");
         add("-device", "virtio-rng-pci");
+        // A sound card that apps can play to, but nobody hears.
+        add("-audiodev", "none,id=silent");
+        add("-device", "intel-hda");
+        add("-device", "hda-output,audiodev=silent");
         let control = format!(
             "user,id=ctl,restrict=on,hostfwd=tcp:127.0.0.1:{}-:22",
             launch.ssh_port
@@ -411,6 +439,7 @@ mod tests {
                 disk: Path::new(r"X:\a,b\work.qcow2"),
                 seed: None,
                 ram_mb: 768,
+                cores: 2,
                 ssh_port: 5000,
             })
             .join(" ");

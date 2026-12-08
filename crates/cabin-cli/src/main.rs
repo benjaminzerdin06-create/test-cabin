@@ -5,7 +5,7 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result, ensure};
 use cabin_core::input::Point;
-use cabin_core::{apps, config, config::Config, doctor, ssh, vm::Vm};
+use cabin_core::{apps, config, config::Config, doctor, ssh, vm::Disk, vm::Vm};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 
@@ -52,6 +52,10 @@ enum Cmd {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
+    /// Build an app from cabin.toml inside the VM. The VM must be off.
+    Build { name: String },
+    /// Copy a built app into the running VM and start it.
+    Open { name: String },
     /// Start an app on the VM's screen, like `cabin launch editor "xterm -e nano"`.
     Launch {
         name: String,
@@ -185,7 +189,7 @@ fn run(cli: Cli) -> Result<u8> {
             };
             let mut vm = Vm::new(&home, config)?;
             vm.emulate = speed.emulate;
-            let state = vm.up(ram)?;
+            let state = vm.up(ram, Disk::Work)?;
             let text = format!("The VM is running with {ram} MB of RAM.");
             say(serde_json::to_value(state)?, &text);
         }
@@ -236,6 +240,16 @@ fn run(cli: Cli) -> Result<u8> {
                 })
             );
             return Ok(u8::try_from(code).unwrap_or(255));
+        }
+        Cmd::Build { name } => {
+            eprintln!("Building {name}. The first build takes several minutes.");
+            let log = Vm::new(&home, config)?.build(&name)?;
+            let text = format!("Built {name}. Open it with `cabin open {name}`.");
+            say(json!({ "ok": true, "log": log }), &text);
+        }
+        Cmd::Open { name } => {
+            Vm::new(&home, config)?.open(&name)?;
+            say(json!({ "ok": true }), &format!("Started {name}."));
         }
         Cmd::Launch { name, command } => {
             let script = apps::launch(&name, &command)?;

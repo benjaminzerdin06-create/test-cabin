@@ -23,6 +23,7 @@ pub struct Config {
 #[serde(deny_unknown_fields)]
 pub struct Vm {
     pub cores: u32,
+    pub build_cores: u32,
     pub base_mb: u32,
     pub build_mb: u32,
     pub disk_gb: u32,
@@ -37,6 +38,11 @@ pub struct App {
     pub repo: Option<String>,
     pub path: Option<PathBuf>,
     pub app_mb: u32,
+    pub build: String,
+    pub files: Vec<String>,
+    pub run: String,
+    #[serde(default)]
+    pub exclude: Vec<String>,
 }
 
 impl Config {
@@ -60,7 +66,9 @@ impl Config {
 
     fn validate(&self) -> Result<()> {
         let vm = &self.vm;
-        ensure!((1..=64).contains(&vm.cores), "vm.cores must be 1 to 64");
+        for cores in [vm.cores, vm.build_cores] {
+            ensure!((1..=64).contains(&cores), "cores must be 1 to 64");
+        }
         ensure!(
             (128..=65536).contains(&vm.base_mb),
             "vm.base_mb must be 128 to 65536"
@@ -123,7 +131,7 @@ mod tests {
             ("cores = 2", "cores = 0"),
             ("width = 1280", "width = 10"),
             ("[apps.juxable]", "[apps.\"../juxable\"]"),
-            ("[apps.juxable]", "[apps.juxable]\npath = 'x'"),
+            ("[apps.juxable]", "[apps.juxable]\nrepo = 'x'"),
             ("cores = 2", "coers = 2"),
         ] {
             let text = REAL.replacen(from, to, 1);
