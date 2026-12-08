@@ -1,0 +1,14 @@
+#cloud-config
+hostname: testcabin
+users:
+  - name: claude
+    shell: /bin/bash
+    sudo: "ALL=(ALL) NOPASSWD:ALL"
+    lock_passwd: true
+    ssh_authorized_keys:
+      - "@SSH_KEY@"
+runcmd:
+  # A login prompt on the serial port would cut off the setup log.
+  - [systemctl, mask, --now, serial-getty@ttyS0.service]
+  - [sh, -c, "mkdir -p /run/seed; mount -o ro LABEL=CIDATA /run/seed || mount -o ro LABEL=cidata /run/seed"]
+  - [sh, -c, "bash /run/seed/setup.sh > /dev/ttyS0 2>&1; sync; poweroff"]

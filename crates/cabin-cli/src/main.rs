@@ -3,10 +3,10 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use anyhow::{Context, Result};
-use cabin_core::{config, config::Config, doctor};
+use anyhow::{Context, Result, ensure};
+use cabin_core::{config, config::Config, doctor, ssh, vm::Vm};
 use clap::{Parser, Subcommand};
-use serde_json::json;
+use serde_json::{Value, json};
 
 #[derive(Parser)]
 #[command(name = "cabin", version, about = "Test apps in a lightweight Linux VM")]
@@ -27,14 +27,44 @@ enum Cmd {
     Doctor,
     /// List the apps and the RAM the VM gets for each.
     Apps,
+    /// Build the Debian VM from the downloaded image. Needed once.
+    Setup(Speed),
+    /// Start the VM.
+    Up {
+        /// Give the VM the RAM this app needs.
+        #[arg(long, conflicts_with = "ram")]
+        app: Option<String>,
+        /// RAM in MB.
+        #[arg(long, default_value_t = 768, value_parser = clap::value_parser!(u32).range(256..=65536))]
+        ram: u32,
+        #[command(flatten)]
+        speed: Speed,
+    },
+    /// Shut the VM down.
+    Down,
+    /// Throw away every change since setup. Leaves the VM off.
+    Reset,
+    /// Show whether the VM is running and how much RAM it uses.
+    Status,
+    /// Run a command in the VM, like `cabin exec "free -h"`.
+    Exec {
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
+}
+
+#[derive(clap::Args)]
+struct Speed {
+    /// Run without the Windows hypervisor. Very slow.
+    #[arg(long)]
+    emulate: bool,
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let json = cli.json;
     match run(cli) {
-        Ok(true) => ExitCode::SUCCESS,
-        Ok(false) => ExitCode::FAILURE,
+        Ok(code) => ExitCode::from(code),
         Err(error) => {
             if json {
                 println!("{}", json!({ "error": format!("{error:#}") }));
@@ -46,46 +76,118 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(cli: Cli) -> Result<bool> {
+/// Returns the exit code.
+fn run(cli: Cli) -> Result<u8> {
     let home = match cli.home {
         Some(home) => home,
         None => locate_home().context("cabin.toml not found; pass --home")?,
     };
     let config = Config::load(&home)?;
+    let say = |value: Value, text: &str| {
+        if cli.json {
+            println!("{value}");
+        } else {
+            println!("{text}");
+        }
+    };
     match cli.command {
         Cmd::Doctor => {
             let checks = doctor::run(&home);
             let ok = checks.iter().all(|c| c.ok);
-            if cli.json {
-                println!("{}", json!({ "ok": ok, "checks": checks }));
-            } else {
-                for c in &checks {
+            let lines: Vec<_> = checks
+                .iter()
+                .map(|c| {
                     let mark = if c.ok { "ok     " } else { "MISSING" };
-                    println!("{mark} {:<13} {}", c.name, c.detail);
-                }
-            }
-            Ok(ok)
+                    format!("{mark} {:<13} {}", c.name, c.detail)
+                })
+                .collect();
+            say(json!({ "ok": ok, "checks": checks }), &lines.join("\n"));
+            return Ok(u8::from(!ok));
         }
         Cmd::Apps => {
-            let apps: Vec<_> = config
-                .apps
-                .iter()
-                .map(|(name, app)| (name, config.ram_for(app)))
-                .collect();
-            if cli.json {
-                let list: Vec<_> = apps
-                    .iter()
-                    .map(|(name, ram)| json!({ "name": name, "ram_mb": ram }))
-                    .collect();
-                println!("{}", json!({ "apps": list }));
-            } else {
-                for (name, ram) in apps {
-                    println!("{name:<14} {ram} MB");
-                }
+            let mut list = Vec::new();
+            let mut lines = Vec::new();
+            for (name, app) in &config.apps {
+                let ram = config.ram_for(app);
+                list.push(json!({ "name": name, "ram_mb": ram }));
+                lines.push(format!("{name:<14} {ram} MB"));
             }
-            Ok(true)
+            say(json!({ "apps": list }), &lines.join("\n"));
+        }
+        Cmd::Setup(speed) => {
+            let mut vm = Vm::new(&home, config)?;
+            vm.emulate = speed.emulate;
+            eprintln!("Setting up Debian. This takes a few minutes.");
+            vm.setup()?;
+            say(
+                json!({ "ok": true }),
+                "The VM is ready. Start it with `cabin up`.",
+            );
+        }
+        Cmd::Up { app, ram, speed } => {
+            let ram = match app {
+                Some(name) => {
+                    let app = config.apps.get(&name);
+                    config.ram_for(app.with_context(|| format!("no app called {name}"))?)
+                }
+                None => ram,
+            };
+            let mut vm = Vm::new(&home, config)?;
+            vm.emulate = speed.emulate;
+            let state = vm.up(ram)?;
+            let text = format!("The VM is running with {ram} MB of RAM.");
+            say(serde_json::to_value(state)?, &text);
+        }
+        Cmd::Down => {
+            Vm::new(&home, config)?.down()?;
+            say(json!({ "ok": true }), "The VM is off.");
+        }
+        Cmd::Reset => {
+            Vm::new(&home, config)?.reset()?;
+            say(json!({ "ok": true }), "The VM is clean again, and off.");
+        }
+        Cmd::Status => {
+            let vm = Vm::new(&home, config)?;
+            if !vm.is_running() {
+                say(json!({ "running": false }), "The VM is off.");
+                return Ok(0);
+            }
+            let state = vm.state()?;
+            let out = vm.ssh("free -m | awk '/^Mem/ { print $3 }'")?.output()?;
+            let used: u32 = String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .parse()
+                .context("the VM is running but does not answer")?;
+            let text = format!("The VM is running and uses {used} of {} MB.", state.ram_mb);
+            say(
+                json!({ "running": true, "used_mb": used, "vm": state }),
+                &text,
+            );
+        }
+        Cmd::Exec { command } => {
+            let mut ssh = Vm::new(&home, config)?.ssh(&ssh::join(&command))?;
+            if !cli.json {
+                let code = ssh.status()?.code().unwrap_or(255);
+                ensure!(
+                    code != 255,
+                    "the VM does not answer, or the command returned 255"
+                );
+                return Ok(u8::try_from(code).unwrap_or(255));
+            }
+            let out = ssh.output()?;
+            let code = out.status.code().unwrap_or(255);
+            println!(
+                "{}",
+                json!({
+                    "exit_code": code,
+                    "stdout": String::from_utf8_lossy(&out.stdout),
+                    "stderr": String::from_utf8_lossy(&out.stderr),
+                })
+            );
+            return Ok(u8::try_from(code).unwrap_or(255));
         }
     }
+    Ok(0)
 }
 
 /// Looks upward from the current folder, then from where cabin.exe is.

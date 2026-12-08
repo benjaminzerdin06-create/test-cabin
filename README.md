@@ -9,9 +9,21 @@ with a virtual mouse and keyboard, without touching the PC's real input.
 | --- | --- |
 | `cabin doctor` | Checks that QEMU, the hypervisor and the Debian image are ready |
 | `cabin apps` | Lists the apps and the RAM the VM gets for each |
+| `cabin setup` | Builds the Debian VM from the downloaded image. Needed once |
+| `cabin up --app juxable` | Starts the VM with the RAM that app needs, or use `--ram 512` |
+| `cabin down` | Shuts the VM down |
+| `cabin reset` | Throws away every change since setup |
+| `cabin status` | Shows whether the VM is running and the RAM in use |
+| `cabin exec "free -h"` | Runs a command inside the VM |
 
 Add `--json` to any command for output a script can read. Settings are in
 `cabin.toml`.
+
+## How isolated is it?
+
+The VM cannot see the PC's files, and its window-less screen never receives the
+PC's mouse or keyboard. While its internet link is on, programs in the VM can
+still reach the local network and servers running on this PC.
 
 ## Development
 

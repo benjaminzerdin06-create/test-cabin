@@ -25,6 +25,7 @@ pub struct Vm {
     pub cores: u32,
     pub base_mb: u32,
     pub build_mb: u32,
+    pub disk_gb: u32,
     pub width: u32,
     pub height: u32,
 }
@@ -71,6 +72,10 @@ impl Config {
         ensure!(
             (640..=3840).contains(&vm.width) && (480..=2160).contains(&vm.height),
             "the screen must be between 640x480 and 3840x2160"
+        );
+        ensure!(
+            (8..=500).contains(&vm.disk_gb),
+            "vm.disk_gb must be 8 to 500"
         );
         for (name, app) in &self.apps {
             ensure!(

@@ -1,0 +1,12 @@
+version: 2
+ethernets:
+  # Control link to the PC. No internet, always on.
+  ctl:
+    match: { macaddress: "52:54:00:ca:b1:01" }
+    dhcp4: true
+    dhcp4-overrides: { use-routes: false, use-dns: false }
+  # Internet link. Can be unplugged while the VM runs.
+  net:
+    match: { macaddress: "52:54:00:ca:b1:02" }
+    dhcp4: true
+    optional: true

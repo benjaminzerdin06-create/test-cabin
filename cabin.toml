@@ -4,6 +4,7 @@
 cores = 2
 base_mb = 300   # RAM for Debian itself
 build_mb = 4096 # RAM while compiling an app, only for the build
+disk_gb = 20    # upper limit; the disk file only grows as it fills
 width = 1280
 height = 800
 
