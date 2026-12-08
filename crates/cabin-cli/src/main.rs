@@ -5,6 +5,7 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result, ensure};
 use cabin_core::input::Point;
+use cabin_core::report::{Kind, Reports};
 use cabin_core::{apps, config, config::Config, doctor, ssh, vm::Disk, vm::Vm};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
@@ -28,7 +29,8 @@ enum Cmd {
     Doctor,
     /// List the apps and the RAM the VM gets for each.
     Apps,
-    /// Build the Debian VM from the downloaded image. Needed once.
+    /// Build the Debian VM from the downloaded image. Needed once. Running it
+    /// again deletes snapshots and build tools.
     Setup(Speed),
     /// Start the VM.
     Up {
@@ -47,6 +49,17 @@ enum Cmd {
     Reset,
     /// Show whether the VM is running and how much RAM it uses.
     Status,
+    /// Plug the VM's internet link in or out.
+    Network {
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+    },
+    /// Save and restore states of the VM's disk. The VM must be off.
+    #[command(subcommand)]
+    Snapshot(Snapshot),
+    /// Record a test. Commands in between are added to the report.
+    #[command(subcommand)]
+    Test(Test),
     /// Run a command in the VM, like `cabin exec "free -h"`.
     Exec {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
@@ -108,6 +121,55 @@ enum Cmd {
     Type { text: String },
 }
 
+#[derive(Subcommand)]
+enum Snapshot {
+    List,
+    Save {
+        name: String,
+    },
+    /// Replace the VM's disk with a snapshot.
+    Restore {
+        name: String,
+    },
+    Delete {
+        name: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum Test {
+    Start {
+        name: String,
+    },
+    /// Note whether the app did what it should, with a screenshot.
+    Check {
+        text: String,
+        /// It did not.
+        #[arg(long)]
+        fail: bool,
+    },
+    /// Write the report. Exits with 1 if a check failed.
+    Finish,
+}
+
+impl Cmd {
+    /// Commands that belong in a test report.
+    fn is_action(&self) -> bool {
+        !matches!(
+            self,
+            Self::Doctor
+                | Self::Apps
+                | Self::Status
+                | Self::Ps
+                | Self::Logs { .. }
+                | Self::Windows
+                | Self::Screenshot { .. }
+                | Self::Snapshot(Snapshot::List)
+                | Self::Test(_)
+        )
+    }
+}
+
 #[derive(clap::Args)]
 struct Speed {
     /// Run without the Windows hypervisor. Very slow.
@@ -118,7 +180,20 @@ struct Speed {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let json = cli.json;
-    match run(cli) {
+    let action = cli.command.is_action();
+    let home = cli.home.clone().or_else(locate_home);
+    let result = run(cli);
+    if let Some(home) = home.filter(|_| action) {
+        let reports = Reports::new(&home);
+        if reports.active().is_some() {
+            let args: Vec<_> = std::env::args().skip(1).filter(|a| a != "--json").collect();
+            let ok = matches!(result, Ok(0));
+            if let Err(error) = reports.add(Kind::Action, &args.join(" "), ok, None) {
+                eprintln!("could not add this to the test report: {error:#}");
+            }
+        }
+    }
+    match result {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
             if json {
@@ -218,6 +293,71 @@ fn run(cli: Cli) -> Result<u8> {
                 json!({ "running": true, "used_mb": used, "vm": state }),
                 &text,
             );
+        }
+        Cmd::Network { state } => {
+            Vm::new(&home, config)?.set_online(state == "on")?;
+            say(json!({ "ok": true }), &format!("The network is {state}."));
+        }
+        Cmd::Snapshot(command) => {
+            let vm = Vm::new(&home, config)?;
+            let text = match command {
+                Snapshot::List => {
+                    let mut list = Vec::new();
+                    let mut lines = Vec::new();
+                    for (name, size) in vm.snapshots()? {
+                        lines.push(format!("{name:<20} {size} MB"));
+                        list.push(json!({ "name": name, "size_mb": size }));
+                    }
+                    say(json!({ "snapshots": list }), &lines.join("\n"));
+                    return Ok(0);
+                }
+                Snapshot::Save { name } => {
+                    vm.save_snapshot(&name)?;
+                    format!("Saved {name}.")
+                }
+                Snapshot::Restore { name } => {
+                    vm.restore_snapshot(&name)?;
+                    format!("Restored {name}. Start the VM with `cabin up`.")
+                }
+                Snapshot::Delete { name } => {
+                    vm.delete_snapshot(&name)?;
+                    format!("Deleted {name}.")
+                }
+            };
+            say(json!({ "ok": true }), &text);
+        }
+        Cmd::Test(command) => {
+            let reports = Reports::new(&home);
+            match command {
+                Test::Start { name } => {
+                    let dir = reports.start(&name)?;
+                    say(json!({ "dir": dir }), &format!("Recording {name}."));
+                }
+                Test::Check { text, fail } => {
+                    let dir = reports
+                        .active()
+                        .context("run `cabin test start NAME` first")?;
+                    let shot = format!("{}.png", Reports::steps(&dir)?.len());
+                    // A crashed VM is a result too, so the picture is optional.
+                    let taken = Vm::new(&home, config)
+                        .and_then(|vm| vm.input()?.screenshot(&dir.join(&shot)))
+                        .is_ok();
+                    reports.add(Kind::Check, &text, !fail, taken.then_some(shot))?;
+                    say(json!({ "ok": true, "screenshot": taken }), "Noted.");
+                }
+                Test::Finish => {
+                    let summary = reports.finish()?;
+                    let text = format!(
+                        "{} passed, {} failed. Report: {}",
+                        summary.passed,
+                        summary.failed,
+                        summary.report.display()
+                    );
+                    let code = u8::from(summary.failed > 0);
+                    say(serde_json::to_value(summary)?, &text);
+                    return Ok(code);
+                }
+            }
         }
         Cmd::Exec { command } => {
             let mut ssh = Vm::new(&home, config)?.ssh(&ssh::join(&command))?;

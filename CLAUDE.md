@@ -20,6 +20,9 @@ cabin logs juxable; cabin ps # errors and exit codes
 cabin down                   # gives the RAM back
 ```
 
+- To leave a report for the owner, run `cabin test start NAME` first, then
+  `cabin test check "Play makes no error"` (add `--fail` if it went wrong) after
+  each thing you verify, and `cabin test finish` at the end.
 - Coordinates are screenshot pixels. Take a new screenshot after each step that
   changes the screen.
 - You have root in the VM: `cabin exec "sudo apt-get install -y PACKAGE"`.

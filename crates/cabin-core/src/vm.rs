@@ -39,6 +39,8 @@ pub struct State {
     pub cores: u32,
     pub ssh_port: u16,
     pub disk: Disk,
+    /// Whether the internet link is plugged in.
+    pub online: bool,
 }
 
 pub struct Vm {
@@ -73,7 +75,7 @@ impl Vm {
     fn base(&self) -> PathBuf {
         self.dir.join("base.qcow2")
     }
-    fn disk(&self, disk: Disk) -> PathBuf {
+    pub(crate) fn disk(&self, disk: Disk) -> PathBuf {
         self.dir.join(match disk {
             Disk::Work => "work.qcow2",
             Disk::Build => "build.qcow2",
@@ -91,7 +93,7 @@ impl Vm {
 
     /// Held while starting, stopping or changing disks. QEMU does not lock
     /// disk files on Windows, and two VMs on one disk would destroy it.
-    fn lock(&self) -> Result<File> {
+    pub(crate) fn lock(&self) -> Result<File> {
         let file = File::create(self.run_file("lock"))?;
         if file.try_lock().is_err() {
             bail!("another cabin command is starting, stopping or setting up the VM");
@@ -143,7 +145,18 @@ impl Vm {
         })
     }
 
+    /// Plugs the VM's internet link in or out. Control commands keep working.
+    pub fn set_online(&self, online: bool) -> Result<()> {
+        let mut state = self.state()?;
+        self.qmp()?
+            .run("set_link", json!({ "name": "internet", "up": online }))?;
+        state.online = online;
+        fs::write(self.run_file("state.json"), serde_json::to_vec(&state)?)?;
+        Ok(())
+    }
+
     /// Builds the Debian base from the downloaded image. Takes a few minutes.
+    /// Removes snapshots and build tools made with an older base.
     pub fn setup(&self) -> Result<()> {
         let _lock = self.lock()?;
         ensure!(!self.is_running(), "stop the VM first");
@@ -196,6 +209,9 @@ impl Vm {
         // Layers only fit the base they were made on.
         remove(&self.disk(Disk::Work))?;
         remove(&self.disk(Disk::Build))?;
+        if self.snapshot_dir().exists() {
+            fs::remove_dir_all(self.snapshot_dir())?;
+        }
         fs::rename(&compact, self.base())?;
         remove(&building)?;
         self.new_disk(Disk::Work)
@@ -217,6 +233,7 @@ impl Vm {
             },
             ssh_port: free_port()?,
             disk,
+            online: true,
         };
         fs::write(self.run_file("state.json"), serde_json::to_vec(&state)?)?;
         self.launch(&Launch {
