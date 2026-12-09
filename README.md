@@ -35,7 +35,12 @@ Add `--json` to any command for output a script can read. Settings are in
 `target\release\test-cabin.exe` shows the VM's live screen, what Claude is
 doing, test results, snapshots and settings. **STOP CLAUDE** blocks Claude's
 next commands until you press Resume. **Take over** lets you use the VM
-yourself. Closing the window also turns the VM off, even if Claude is using it.
+yourself. Closing the window puts everything back to the default: it ends a
+pause or take-over, so nobody holds control, and turns the VM off, even if
+Claude is using it.
+
+To open it from Windows search, run `.\install.ps1` once. It builds the release
+and adds **Test Cabin** to the Start menu. Run it again after updating to rebuild.
 
 ## How isolated is it?
 

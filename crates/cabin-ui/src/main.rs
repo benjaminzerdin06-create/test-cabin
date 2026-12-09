@@ -43,17 +43,19 @@ fn main() -> eframe::Result {
         }),
     );
     // The window is gone by now, so the owner does not have to wait for this.
-    stop_vm();
+    reset_on_close();
     result
 }
 
-/// Closing the window also turns the VM off, so nothing keeps running.
-fn stop_vm() {
-    let Some(vm) = locate_home().and_then(|home| {
-        Config::load(&home)
-            .and_then(|config| Vm::new(&home, config))
-            .ok()
-    }) else {
+/// Closing the window puts everything back to the default: nobody holds
+/// control and the VM is off, so nothing keeps running.
+fn reset_on_close() {
+    let Some(home) = locate_home() else {
+        return;
+    };
+    // The window is gone, so a pause or take-over has nobody left to end it.
+    let _ = control::set_paused(&home, false);
+    let Ok(vm) = Config::load(&home).and_then(|config| Vm::new(&home, config)) else {
         return;
     };
     // Fails while the VM is just being started or stopped, so try again.
