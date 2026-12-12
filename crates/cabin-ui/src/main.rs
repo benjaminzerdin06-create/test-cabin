@@ -24,13 +24,20 @@ const AMBER: Color32 = Color32::from_rgb(232, 173, 72);
 /// Claude counts as active for this long after its newest command.
 const ACTIVE: Duration = Duration::from_secs(20);
 
+/// The window and taskbar icon. The same picture is embedded in the .exe by build.rs.
+fn app_icon() -> egui::IconData {
+    eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))
+        .expect("assets/icon.png is a valid PNG")
+}
+
 fn main() -> eframe::Result {
     process::HIDE_CONSOLES.store(true, Ordering::Relaxed);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Test Cabin")
             .with_inner_size([1240.0, 780.0])
-            .with_min_inner_size([860.0, 520.0]),
+            .with_min_inner_size([860.0, 520.0])
+            .with_icon(app_icon()),
         ..Default::default()
     };
     let result = eframe::run_native(
