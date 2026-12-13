@@ -30,6 +30,7 @@ cabin down                   # gives the RAM back
 - If a command says the owner paused Claude, stop and tell them. Never remove
   the pause yourself.
 - Windows-only bugs do not show up here.
+- Never put passwords, keys or logins in the VM.
 
 ## Several VMs and a private network
 
@@ -54,7 +55,6 @@ cabin down --all
 - `cabin build` always runs on the main VM; every VM can `open` the result.
 - Snapshots are shared: save one from a VM and restore it into another.
 - The owner can watch any VM by picking it in the window.
-- Never put passwords, keys or logins in the VM.
 
 # Changing Test Cabin
 

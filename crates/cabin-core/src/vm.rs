@@ -357,7 +357,7 @@ impl Vm {
         }
         // Held until this VM's address is written down, so that two VMs
         // starting at once do not get the same one.
-        let lan_lock = File::create(self.dir.join("run").join("lan.lock"))?;
+        let lan_lock = File::create(lan::start_lock(&self.dir))?;
         lan_lock.lock()?;
         let lan = match disk {
             Disk::Work => {

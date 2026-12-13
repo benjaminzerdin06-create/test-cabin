@@ -187,8 +187,8 @@ impl Worker {
     fn show_screen(&self) -> Result<()> {
         let shown = self.selected();
         let mut screen = self.vm()?.screen()?;
-        while self.watching.load(Ordering::Relaxed) && shown == self.selected() {
-            screen.update()?;
+        let keep = || self.watching.load(Ordering::Relaxed) && shown == self.selected();
+        while screen.update_while(keep)? {
             let size = [screen.width, screen.height];
             let image = egui::ColorImage::from_rgba_premultiplied(size, &screen.pixels);
             if shown != self.selected() {

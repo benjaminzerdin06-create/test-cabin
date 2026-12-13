@@ -28,6 +28,10 @@ const STARTUP_GRACE: Duration = Duration::from_secs(60);
 fn lock_file(dir: &Path) -> PathBuf {
     dir.join("run").join("lan-switch.lock")
 }
+/// Held while a VM gets its address and starts.
+pub(crate) fn start_lock(dir: &Path) -> PathBuf {
+    dir.join("run").join("lan.lock")
+}
 fn port_file(dir: &Path) -> PathBuf {
     dir.join("run").join("lan-switch.port")
 }
@@ -92,8 +96,17 @@ pub fn serve(dir: &Path) -> Result<()> {
                 } else {
                     STARTUP_GRACE
                 };
-                if last_seen_vm.elapsed() > grace {
-                    break;
+                // `up` holds this lock until its VM runs, so the switch never
+                // leaves just as a VM is starting.
+                if last_seen_vm.elapsed() > grace
+                    && let Ok(starting) = File::create(start_lock(dir))
+                    && starting.try_lock().is_ok()
+                    && lan_ports(home).is_empty()
+                {
+                    let _ = fs::remove_file(port_file(dir));
+                    // Before `starting` is let go, so the next VM sees no switch.
+                    drop(lock);
+                    return Ok(());
                 }
             } else {
                 seen_any = true;
@@ -124,8 +137,6 @@ pub fn serve(dir: &Path) -> Result<()> {
             }
         }
     }
-    let _ = fs::remove_file(port_file(dir));
-    Ok(())
 }
 
 /// The UDP ports of the running VMs' private network cards.

@@ -163,8 +163,8 @@ impl Window {
         let selected = self.worker.selected();
         let label = |name: &str| match running.iter().find(|s| s.name == name) {
             Some(state) => match state.lan {
-                Some(lan) => format!("{name}  ●  {}", lan.address()),
-                None => format!("{name}  ●"),
+                Some(lan) => format!("{name}  •  {}", lan.address()),
+                None => format!("{name}  •"),
             },
             None => name.to_owned(),
         };
