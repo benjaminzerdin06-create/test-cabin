@@ -11,7 +11,8 @@ with a virtual mouse and keyboard, without touching the PC's real input.
 | `cabin apps` | Lists the apps and the RAM the VM gets for each |
 | `cabin setup` | Builds the Debian VM from the downloaded image. Needed once |
 | `cabin up --app juxable` | Starts the VM with the RAM that app needs, or use `--ram 512` |
-| `cabin down` | Shuts the VM down |
+| `cabin down` | Shuts the VM down, or every VM with `--all` |
+| `cabin vms` | Lists the running VMs with their RAM and private address |
 | `cabin reset` | Throws away every change since setup |
 | `cabin status` | Shows whether the VM is running and the RAM in use |
 | `cabin network off` | Unplugs the VM's internet, or `on` to plug it back in |
@@ -30,12 +31,22 @@ with a virtual mouse and keyboard, without touching the PC's real input.
 Add `--json` to any command for output a script can read. Settings are in
 `cabin.toml`.
 
+## Several VMs
+
+Add `--vm NAME` to any command to use another VM, like
+`cabin up --vm client --app juxable`. Each VM has its own disk on the same
+Debian base. Every running VM is on a private network, 10.0.0.0/24, with the
+main VM at 10.0.0.1 and the others numbered from .2. That network only links
+the VMs to each other: a small switch inside Test Cabin passes packets between
+them on 127.0.0.1 and stops when the last VM does.
+
 ## Window
 
 `target\release\test-cabin.exe` shows the VM's live screen, what Claude is
 doing, test results, snapshots and settings. **STOP CLAUDE** blocks Claude's
 next commands until you press Resume. **Take over** lets you use the VM
-yourself. Closing the window also turns the VM off, even if Claude is using it.
+yourself. The picker at the top left switches between VMs, and can add a new
+one. Closing the window turns every VM off, even if Claude is using it.
 
 ## How isolated is it?
 

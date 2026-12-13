@@ -6,6 +6,7 @@ pub mod config;
 pub mod control;
 pub mod doctor;
 pub mod input;
+pub mod lan;
 pub mod process;
 pub mod qmp;
 pub mod report;

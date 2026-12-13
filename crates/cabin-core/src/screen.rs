@@ -1,9 +1,12 @@
 //! Reads the VM's live picture over VNC, through a socket file that only
 //! exists on this PC. QEMU sends just the parts that changed.
 
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
+use std::thread;
+use std::time::Duration;
 
 use anyhow::{Result, bail, ensure};
+use uds_windows::UnixStream;
 
 const RAW: i32 = 0;
 const DESKTOP_SIZE: i32 = -223;
@@ -15,6 +18,33 @@ pub struct Screen<S: Read + Write> {
     /// Four bytes per pixel: red, green, blue, and one that is always 255.
     pub pixels: Vec<u8>,
     complete: bool,
+}
+
+impl Screen<UnixStream> {
+    /// Like `update`, but gives up and returns false once `keep` does. A still
+    /// picture sends nothing, so `update` alone could wait forever.
+    pub fn update_while(&mut self, keep: impl Fn() -> bool) -> Result<bool> {
+        self.request()?;
+        while keep() {
+            let mut kind = [0];
+            self.stream.set_nonblocking(true)?;
+            let got = self.stream.read(&mut kind);
+            self.stream.set_nonblocking(false)?;
+            match got {
+                Ok(0) => bail!("the VM closed its picture"),
+                Ok(_) => {
+                    if self.message(kind[0])? {
+                        return Ok(true);
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(false)
+    }
 }
 
 impl<S: Read + Write> Screen<S> {
@@ -64,27 +94,45 @@ impl<S: Read + Write> Screen<S> {
 
     /// Waits until the picture changes, and updates `pixels`.
     pub fn update(&mut self) -> Result<()> {
+        self.request()?;
+        loop {
+            let [kind] = read(&mut self.stream)?;
+            if self.message(kind)? {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Asks for the parts that changed since the last request.
+    fn request(&mut self) -> Result<()> {
         let mut request = vec![3, u8::from(self.complete), 0, 0, 0, 0];
         for size in [self.width, self.height] {
             request.extend(u16::try_from(size)?.to_be_bytes());
         }
         self.stream.write_all(&request)?;
         self.complete = true;
-        loop {
-            match read::<1>(&mut self.stream)? {
-                [0] => return self.read_rectangles(),
-                [2] => {} // A beep.
-                [3] => {
-                    let head: [u8; 7] = read(&mut self.stream)?;
-                    let size = u32::from_be_bytes([head[3], head[4], head[5], head[6]]);
-                    std::io::copy(
-                        &mut Read::by_ref(&mut self.stream).take(size.into()),
-                        &mut std::io::sink(),
-                    )?;
-                }
-                [other] => bail!("unknown VNC message {other}"),
+        Ok(())
+    }
+
+    /// Reads the rest of a message. True if it held a picture.
+    fn message(&mut self, kind: u8) -> Result<bool> {
+        match kind {
+            0 => {
+                self.read_rectangles()?;
+                return Ok(true);
             }
+            2 => {} // A beep.
+            3 => {
+                let head: [u8; 7] = read(&mut self.stream)?;
+                let size = u32::from_be_bytes([head[3], head[4], head[5], head[6]]);
+                std::io::copy(
+                    &mut Read::by_ref(&mut self.stream).take(size.into()),
+                    &mut std::io::sink(),
+                )?;
+            }
+            other => bail!("unknown VNC message {other}"),
         }
+        Ok(false)
     }
 
     fn read_rectangles(&mut self) -> Result<()> {
