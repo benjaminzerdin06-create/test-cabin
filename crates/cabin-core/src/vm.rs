@@ -2,9 +2,12 @@
 //!
 //! `base.qcow2` is Debian after setup and is never written again. `work.qcow2`
 //! holds every change on top of it, so a reset only replaces that one file.
+//!
+//! Several VMs can run at once. The main VM lives in `.cabin` itself, every
+//! other one in `.cabin/vms/NAME` with its own `work.qcow2` on the same base.
 
 use std::fs::{self, File};
-use std::net::TcpListener;
+use std::net::{TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -18,7 +21,10 @@ use crate::config::Config;
 use crate::input::Input;
 use crate::qmp::Qmp;
 use crate::screen::Screen;
-use crate::{doctor, process, ssh};
+use crate::{doctor, lan, process, ssh};
+
+/// The VM that commands use unless they name another.
+pub const MAIN: &str = "main";
 
 const SETUP_DONE: &str = "CABIN-SETUP-OK";
 const SETUP_RAM_MB: u32 = 1536;
@@ -44,10 +50,39 @@ pub struct State {
     pub online: bool,
     pub width: u32,
     pub height: u32,
+    /// Which VM this is.
+    #[serde(default = "main_name")]
+    pub name: String,
+    /// Its card on the private network between the VMs.
+    #[serde(default)]
+    pub lan: Option<Lan>,
+}
+
+/// A VM's place on the private network.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+pub struct Lan {
+    /// The last number of its address, 10.0.0.N.
+    pub host: u8,
+    /// The UDP port on 127.0.0.1 that its card sends from.
+    pub port: u16,
+}
+
+impl Lan {
+    pub fn address(&self) -> String {
+        format!("{}.{}", lan::PREFIX, self.host)
+    }
+}
+
+fn main_name() -> String {
+    MAIN.to_owned()
 }
 
 pub struct Vm {
+    /// `.cabin`: the base, build disk, built apps and snapshots, shared by all.
     pub(crate) dir: PathBuf,
+    /// This VM's own folder: `.cabin` for the main VM.
+    own: PathBuf,
+    name: String,
     qemu: PathBuf,
     pub(crate) config: Config,
     /// Emulate the CPU instead of using the Windows hypervisor. Very slow.
@@ -60,35 +95,80 @@ struct Launch<'a> {
     ram_mb: u32,
     cores: u32,
     ssh_port: u16,
+    /// The private network: its card and the switch's port.
+    lan: Option<(Lan, u16)>,
 }
 
 impl Vm {
+    /// The main VM.
     pub fn new(home: &Path, config: Config) -> Result<Self> {
+        Self::named(home, config, MAIN)
+    }
+
+    /// The VM called `name`. It is created when it first starts.
+    pub fn named(home: &Path, config: Config, name: &str) -> Result<Self> {
+        check_name(name)?;
         let home = std::path::absolute(home)?;
         let dir = home.join(".cabin");
+        let own = own_dir(&dir, name);
         fs::create_dir_all(dir.join("run"))?;
+        fs::create_dir_all(own.join("run"))?;
         Ok(Self {
             qemu: doctor::find_qemu(&home).context("QEMU is not installed")?,
             dir,
+            own,
+            name: name.to_owned(),
             config,
             emulate: false,
         })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Every VM that was ever started, the main one first.
+    pub fn names(home: &Path) -> Result<Vec<String>> {
+        let mut names = vec![MAIN.to_owned()];
+        let vms = home.join(".cabin").join("vms");
+        if vms.is_dir() {
+            let mut others = Vec::new();
+            for entry in fs::read_dir(vms)? {
+                let entry = entry?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if entry.file_type()?.is_dir() && check_name(&name).is_ok() {
+                    others.push(name);
+                }
+            }
+            others.sort();
+            names.extend(others);
+        }
+        Ok(names)
+    }
+
+    /// The states of the VMs that are running now.
+    pub fn running(home: &Path) -> Vec<State> {
+        Self::names(home)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|name| running_state(home, name))
+            .collect()
     }
 
     fn base(&self) -> PathBuf {
         self.dir.join("base.qcow2")
     }
     pub(crate) fn disk(&self, disk: Disk) -> PathBuf {
-        self.dir.join(match disk {
-            Disk::Work => "work.qcow2",
-            Disk::Build => "build.qcow2",
-        })
+        match disk {
+            Disk::Work => self.own.join("work.qcow2"),
+            Disk::Build => self.dir.join("build.qcow2"),
+        }
     }
     fn key(&self) -> PathBuf {
         self.dir.join("ssh-key")
     }
     fn run_file(&self, name: &str) -> PathBuf {
-        self.dir.join("run").join(name)
+        self.own.join("run").join(name)
     }
     fn serial(&self) -> PathBuf {
         self.run_file("serial.log")
@@ -106,6 +186,14 @@ impl Vm {
 
     pub fn is_running(&self) -> bool {
         UnixStream::connect(self.run_file("qmp.sock")).is_ok()
+    }
+
+    fn ensure_main(&self, what: &str) -> Result<()> {
+        ensure!(
+            self.name == MAIN,
+            "{what} only runs on the main VM; leave out --vm"
+        );
+        Ok(())
     }
 
     pub fn state(&self) -> Result<State> {
@@ -182,8 +270,13 @@ impl Vm {
     /// Builds the Debian base from the downloaded image. Takes a few minutes.
     /// Removes snapshots and build tools made with an older base.
     pub fn setup(&self) -> Result<()> {
+        self.ensure_main("setup")?;
         let _lock = self.lock()?;
-        ensure!(!self.is_running(), "stop the VM first");
+        let home = self.dir.parent().context("no home folder")?;
+        ensure!(
+            Self::running(home).is_empty(),
+            "stop every VM first: `cabin down --all`"
+        );
         let image = self.dir.join("downloads").join(doctor::DEBIAN_IMAGE);
         ensure!(image.is_file(), "{} is missing", image.display());
 
@@ -213,6 +306,7 @@ impl Vm {
             ram_mb: SETUP_RAM_MB,
             cores: self.config.vm.cores,
             ssh_port: free_port()?,
+            lan: None,
         })?;
 
         let limit = Duration::from_secs(if self.emulate { 7200 } else { 1800 });
@@ -233,6 +327,10 @@ impl Vm {
         // Layers only fit the base they were made on.
         remove(&self.disk(Disk::Work))?;
         remove(&self.disk(Disk::Build))?;
+        let others = self.dir.join("vms");
+        if others.exists() {
+            fs::remove_dir_all(others)?;
+        }
         if self.snapshot_dir().exists() {
             fs::remove_dir_all(self.snapshot_dir())?;
         }
@@ -243,12 +341,40 @@ impl Vm {
 
     /// Starts the VM and waits until it accepts commands.
     pub fn up(&self, ram_mb: u32, disk: Disk) -> Result<State> {
+        if disk == Disk::Build {
+            // There is one build disk, and two VMs on it would destroy it.
+            self.ensure_main("building")?;
+        }
         let lock = self.lock()?;
-        ensure!(!self.is_running(), "the VM is already running");
+        ensure!(
+            !self.is_running(),
+            "the VM {} is already running",
+            self.name
+        );
         ensure!(self.base().is_file(), "run `cabin setup` first");
         if !self.disk(disk).is_file() {
             self.new_disk(disk)?;
         }
+        // Held until this VM's address is written down, so that two VMs
+        // starting at once do not get the same one.
+        let lan_lock = File::create(self.dir.join("run").join("lan.lock"))?;
+        lan_lock.lock()?;
+        let lan = match disk {
+            Disk::Work => {
+                let home = self.dir.parent().context("no home folder")?;
+                let used: Vec<u8> = Self::running(home)
+                    .iter()
+                    .filter_map(|state| state.lan.map(|lan| lan.host))
+                    .collect();
+                let card = Lan {
+                    host: lan::free_host(&self.name, &used)?,
+                    port: free_udp_port()?,
+                };
+                Some((card, lan::ensure_switch(&self.dir)?))
+            }
+            // The build VM needs no other VMs.
+            Disk::Build => None,
+        };
         let state = State {
             ram_mb,
             cores: match disk {
@@ -260,6 +386,8 @@ impl Vm {
             online: true,
             width: self.config.vm.width,
             height: self.config.vm.height,
+            name: self.name.clone(),
+            lan: lan.map(|(card, _)| card),
         };
         fs::write(self.run_file("state.json"), serde_json::to_vec(&state)?)?;
         self.launch(&Launch {
@@ -268,7 +396,9 @@ impl Vm {
             ram_mb,
             cores: state.cores,
             ssh_port: state.ssh_port,
+            lan,
         })?;
+        drop(lan_lock);
         drop(lock);
 
         let limit = Duration::from_secs(if self.emulate { 900 } else { 90 });
@@ -281,6 +411,10 @@ impl Vm {
                 .stderr(Stdio::null())
                 .status()?;
             if ready.success() {
+                if let Some(card) = state.lan {
+                    self.output(&lan::guest_script(card.host))
+                        .context("could not connect the VM to the private network")?;
+                }
                 return Ok(state);
             }
             std::thread::sleep(Duration::from_millis(300));
@@ -337,7 +471,13 @@ impl Vm {
         let file = self.disk(disk);
         remove(&file)?;
         let overlay = ["create", "-q", "-f", "qcow2", "-F", "qcow2", "-b"];
-        self.qemu_img(&overlay, &[Path::new("base.qcow2"), &file])
+        // Relative to the new file, so the folder can still be moved.
+        let base = if file.parent() == Some(self.dir.as_path()) {
+            "base.qcow2"
+        } else {
+            "../../base.qcow2"
+        };
+        self.qemu_img(&overlay, &[Path::new(base), &file])
     }
 
     fn qemu_img(&self, args: &[&str], paths: &[&Path]) -> Result<()> {
@@ -367,20 +507,8 @@ impl Vm {
             args.join(" "),
             log.display()
         );
-        // Started through Windows itself rather than as a child process, so the
-        // VM keeps running, without a window, after this command ends.
-        let out = process::command("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-Command", START_SCRIPT])
-            .env("CABIN_LINE", line)
-            // QEMU looks for some of its files here first.
-            .env("CABIN_DIR", self.dir.join("run"))
-            .output()?;
-        let error = String::from_utf8_lossy(&out.stderr);
-        ensure!(
-            out.status.success(),
-            "could not start QEMU: {}",
-            error.trim()
-        );
+        // QEMU looks for some of its files in its folder first.
+        start_hidden(&line, &self.own.join("run")).context("could not start QEMU")?;
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(15) {
             if self.is_running() {
@@ -396,7 +524,7 @@ impl Vm {
         let vm = &self.config.vm;
         let mut args = Vec::new();
         let mut add = |flag: &str, value: &str| args.extend([flag.to_owned(), value.to_owned()]);
-        add("-name", "test-cabin");
+        add("-name", &format!("test-cabin-{}", self.name));
         add("-machine", "q35");
         add("-accel", if self.emulate { "tcg" } else { "whpx" });
         add("-cpu", "max");
@@ -426,6 +554,16 @@ impl Vm {
             "-device",
             "virtio-net-pci,netdev=net,id=internet,mac=52:54:00:ca:b1:02",
         );
+        if let Some((card, switch)) = launch.lan {
+            // Only reaches the other VMs, through the switch on 127.0.0.1.
+            let link = format!(
+                "socket,id=lan,udp=127.0.0.1:{switch},localaddr=127.0.0.1:{}",
+                card.port
+            );
+            add("-netdev", &link);
+            let device = format!("virtio-net-pci,netdev=lan,mac={}", lan::mac(card.host));
+            add("-device", &device);
+        }
         let disk = option_path(launch.disk);
         add(
             "-drive",
@@ -455,6 +593,51 @@ const START_SCRIPT: &str = "$ErrorActionPreference = 'Stop'; \
       -Arguments @{ CommandLine = $env:CABIN_LINE; CurrentDirectory = $env:CABIN_DIR; ProcessStartupInformation = $s }; \
     if ($r.ReturnValue -ne 0) { throw \"Windows error $($r.ReturnValue)\" }";
 
+/// Starts a command line through Windows itself rather than as a child
+/// process, so it keeps running, without a window, after this command ends.
+pub(crate) fn start_hidden(line: &str, dir: &Path) -> Result<()> {
+    let out = process::command("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", START_SCRIPT])
+        .env("CABIN_LINE", line)
+        .env("CABIN_DIR", dir)
+        .output()?;
+    let error = String::from_utf8_lossy(&out.stderr);
+    ensure!(out.status.success(), "{}", error.trim());
+    Ok(())
+}
+
+/// VM names become folder names and appear in commands.
+fn check_name(name: &str) -> Result<()> {
+    ensure!(
+        (1..=20).contains(&name.len())
+            && !name.starts_with('-')
+            && name
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'),
+        "the VM name {name:?} may only use a-z, 0-9 and dashes, up to 20"
+    );
+    Ok(())
+}
+
+fn own_dir(dir: &Path, name: &str) -> PathBuf {
+    if name == MAIN {
+        dir.to_path_buf()
+    } else {
+        dir.join("vms").join(name)
+    }
+}
+
+/// The state of the VM called `name`, if it runs.
+pub(crate) fn running_state(home: &Path, name: &str) -> Option<State> {
+    let run = own_dir(&home.join(".cabin"), name).join("run");
+    UnixStream::connect(run.join("qmp.sock")).ok()?;
+    let state: State = serde_json::from_slice(&fs::read(run.join("state.json")).ok()?).ok()?;
+    Some(State {
+        name: name.to_owned(),
+        ..state
+    })
+}
+
 /// QEMU splits options at commas, and a doubled comma stands for a real one.
 fn option_path(path: &Path) -> String {
     path.display().to_string().replace(',', ",,")
@@ -462,6 +645,10 @@ fn option_path(path: &Path) -> String {
 
 fn free_port() -> Result<u16> {
     Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
+}
+
+fn free_udp_port() -> Result<u16> {
+    Ok(UdpSocket::bind("127.0.0.1:0")?.local_addr()?.port())
 }
 
 fn remove(path: &Path) -> Result<()> {
@@ -481,6 +668,8 @@ mod tests {
     fn builds_an_isolated_vm() {
         let vm = Vm {
             dir: r"X:\a,b\.cabin".into(),
+            own: r"X:\a,b\.cabin".into(),
+            name: MAIN.into(),
             qemu: "qemu".into(),
             config: Config::parse(include_str!("../../../cabin.toml")).unwrap(),
             emulate: false,
@@ -492,6 +681,7 @@ mod tests {
                 ram_mb: 768,
                 cores: 2,
                 ssh_port: 5000,
+                lan: None,
             })
             .join(" ");
         assert!(args.contains("-m 768M"));
@@ -499,5 +689,49 @@ mod tests {
         assert!(args.contains("restrict=on,hostfwd=tcp:127.0.0.1:5000-:22"));
         assert!(args.contains(r"file=X:\a,,b\work.qcow2,"));
         assert!(!args.contains("vvfat"));
+        assert!(!args.contains("id=lan"));
+    }
+
+    #[test]
+    fn links_vms_only_through_the_switch() {
+        let vm = Vm {
+            dir: r"X:\c\.cabin".into(),
+            own: r"X:\c\.cabin\vms\client".into(),
+            name: "client".into(),
+            qemu: "qemu".into(),
+            config: Config::parse(include_str!("../../../cabin.toml")).unwrap(),
+            emulate: false,
+        };
+        let card = Lan {
+            host: 2,
+            port: 6001,
+        };
+        let args = vm
+            .qemu_args(&Launch {
+                disk: Path::new(r"X:\c\.cabin\vms\client\work.qcow2"),
+                seed: None,
+                ram_mb: 768,
+                cores: 2,
+                ssh_port: 5000,
+                lan: Some((card, 6000)),
+            })
+            .join(" ");
+        assert!(args.contains("-name test-cabin-client"));
+        assert!(args.contains("socket,id=lan,udp=127.0.0.1:6000,localaddr=127.0.0.1:6001"));
+        assert!(args.contains("netdev=lan,mac=52:54:00:ca:b3:02"));
+        assert!(args.contains(r"vms\client\run\screen.sock"));
+        assert_eq!(card.address(), "10.0.0.2");
+    }
+
+    #[test]
+    fn checks_vm_names() {
+        for good in ["main", "host", "client-2"] {
+            assert!(check_name(good).is_ok(), "{good}");
+        }
+        for bad in ["", "Host", "a b", "../x", "-x", "a-very-long-name-for-a-vm"] {
+            assert!(check_name(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(own_dir(Path::new("c"), "main"), Path::new("c"));
+        assert_eq!(own_dir(Path::new("c"), "b"), Path::new("c/vms/b"));
     }
 }

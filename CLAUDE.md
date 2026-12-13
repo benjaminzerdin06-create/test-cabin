@@ -30,6 +30,30 @@ cabin down                   # gives the RAM back
 - If a command says the owner paused Claude, stop and tell them. Never remove
   the pause yourself.
 - Windows-only bugs do not show up here.
+
+## Several VMs and a private network
+
+Add `--vm NAME` to any command to use another VM; without it you use the main
+VM. A new name creates a fresh VM on its first `up`. All running VMs share a
+private network that reaches nothing else: the main VM is always `10.0.0.1`,
+the others get `10.0.0.2`, `.3` and so on (`cabin vms` lists them). Use it to
+test two apps talking over a LAN:
+
+```bash
+cabin up --vm host --app cutwish     # prints its address, e.g. 10.0.0.2
+cabin up --vm client --app cutwish   # e.g. 10.0.0.3
+cabin --vm host open cutwish
+cabin --vm client open cutwish
+cabin --vm client exec "ping -c1 10.0.0.2"
+cabin --vm client screenshot client.png
+cabin vms                            # names, RAM and addresses
+cabin down --all
+```
+
+- Each VM needs its own RAM, so check the PC has room for both.
+- `cabin build` always runs on the main VM; every VM can `open` the result.
+- Snapshots are shared: save one from a VM and restore it into another.
+- The owner can watch any VM by picking it in the window.
 - Never put passwords, keys or logins in the VM.
 
 # Changing Test Cabin

@@ -13,7 +13,7 @@ use cabin_core::config::{self, Config};
 use cabin_core::input::Point;
 use cabin_core::report::Kind;
 use cabin_core::vm::{Disk, State, Vm};
-use cabin_core::{control, process};
+use cabin_core::{control, lan, process};
 use eframe::egui::{self, Color32, RichText};
 
 use worker::{Event, Worker};
@@ -32,6 +32,14 @@ fn app_icon() -> egui::IconData {
 
 fn main() -> eframe::Result {
     process::HIDE_CONSOLES.store(true, Ordering::Relaxed);
+    // The private network between VMs started from this window.
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let [arg, dir] = args.as_slice()
+        && arg == lan::SWITCH_ARG
+    {
+        let _ = lan::serve(std::path::Path::new(dir));
+        return Ok(());
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Test Cabin")
@@ -54,19 +62,30 @@ fn main() -> eframe::Result {
     result
 }
 
-/// Closing the window also turns the VM off, so nothing keeps running.
+/// Closing the window also turns every VM off, so nothing keeps running.
 fn stop_vm() {
-    let Some(vm) = locate_home().and_then(|home| {
-        Config::load(&home)
-            .and_then(|config| Vm::new(&home, config))
-            .ok()
-    }) else {
+    let Some(home) = locate_home() else {
         return;
     };
-    // Fails while the VM is just being started or stopped, so try again.
-    let start = Instant::now();
-    while vm.down().is_err() && start.elapsed() < Duration::from_secs(30) {
-        thread::sleep(Duration::from_millis(300));
+    let Ok(config) = Config::load(&home) else {
+        return;
+    };
+    let stopping: Vec<_> = Vm::names(&home)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|name| Vm::named(&home, config.clone(), &name).ok())
+        .map(|vm| {
+            thread::spawn(move || {
+                // Fails while the VM is just being started or stopped, so try again.
+                let start = Instant::now();
+                while vm.down().is_err() && start.elapsed() < Duration::from_secs(30) {
+                    thread::sleep(Duration::from_millis(300));
+                }
+            })
+        })
+        .collect();
+    for thread in stopping {
+        let _ = thread.join();
     }
 }
 
@@ -95,6 +114,8 @@ struct Window {
     take_over: bool,
     picture: Option<egui::TextureHandle>,
     snapshot_name: String,
+    /// The name typed for a new VM.
+    new_vm: String,
     confirm_reset: bool,
     /// A setting that is still being dragged.
     unsaved: Option<([String; 3], u32)>,
@@ -113,6 +134,7 @@ impl Window {
             take_over: false,
             picture: None,
             snapshot_name: String::new(),
+            new_vm: String::new(),
             confirm_reset: false,
             unsaved: None,
         })
@@ -132,9 +154,65 @@ impl Window {
         }
     }
 
+    /// Picks the VM that the window shows and controls.
+    fn vm_picker(&mut self, ui: &mut egui::Ui) {
+        let (names, running) = {
+            let info = self.worker.info();
+            (info.names.clone(), info.running.clone())
+        };
+        let selected = self.worker.selected();
+        let label = |name: &str| match running.iter().find(|s| s.name == name) {
+            Some(state) => match state.lan {
+                Some(lan) => format!("{name}  ●  {}", lan.address()),
+                None => format!("{name}  ●"),
+            },
+            None => name.to_owned(),
+        };
+        let mut picked = None;
+        egui::ComboBox::from_id_salt("vm")
+            .selected_text(label(&selected))
+            .show_ui(ui, |ui| {
+                for name in &names {
+                    if ui
+                        .selectable_label(*name == selected, label(name))
+                        .clicked()
+                    {
+                        picked = Some(name.clone());
+                    }
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    let edit = egui::TextEdit::singleline(&mut self.new_vm)
+                        .hint_text("new VM name")
+                        .desired_width(110.0);
+                    ui.add(edit);
+                    let name = self.new_vm.trim().to_lowercase();
+                    let valid = !name.is_empty()
+                        && name.len() <= 20
+                        && name
+                            .chars()
+                            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+                    if ui.add_enabled(valid, egui::Button::new("Add")).clicked() {
+                        picked = Some(name);
+                        self.new_vm.clear();
+                    }
+                });
+            })
+            .response
+            .on_hover_text("Which VM this window shows. All VMs share a private network, 10.0.0.x");
+        if let Some(name) = picked
+            && name != selected
+        {
+            self.worker.select(&name);
+            self.picture = None;
+            self.take_over = false;
+        }
+    }
+
     fn top_bar(&mut self, ui: &mut egui::Ui, vm: Option<&State>, busy: bool) {
         let ram = self.ram();
         ui.horizontal(|ui| {
+            self.vm_picker(ui);
             let (color, text) = match vm {
                 Some(vm) => (GREEN, format!("Running, {} MB", vm.ram_mb)),
                 None => (Color32::GRAY, "Off".to_owned()),
@@ -156,6 +234,18 @@ impl Window {
                     vm.down()?;
                     Ok("The VM is off.".into())
                 });
+            }
+            if self.worker.info().running.len() > 1 {
+                let stop_all = egui::Button::new("Stop all");
+                if ui.add_enabled(!busy, stop_all).clicked() {
+                    let home = self.worker.home.clone();
+                    self.worker.job("Stopping every VM", move |_| {
+                        for state in Vm::running(&home) {
+                            Vm::named(&home, Config::load(&home)?, &state.name)?.down()?;
+                        }
+                        Ok("Every VM is off.".into())
+                    });
+                }
             }
             let reset = if self.confirm_reset {
                 "Erase changes?"
@@ -234,6 +324,13 @@ impl Window {
         ui.add_space(8.0);
         let ram = self.ram();
         let running = vm.is_some();
+        // Builds run on the main VM, so that is the one that must be off.
+        let main_running = self
+            .worker
+            .info()
+            .running
+            .iter()
+            .any(|state| state.name == cabin_core::vm::MAIN);
         ui.horizontal(|ui| {
             if ui.add_enabled(!busy, egui::Button::new("Open")).clicked() {
                 let name = self.app.clone();
@@ -247,13 +344,14 @@ impl Window {
                 self.tab = Tab::Live;
             }
             let build = ui
-                .add_enabled(!busy && !running, egui::Button::new("Build"))
+                .add_enabled(!busy && !main_running, egui::Button::new("Build"))
                 .on_hover_text("Build the newest source. Uses more RAM for a few minutes.")
-                .on_disabled_hover_text("Stop the VM first");
+                .on_disabled_hover_text("Stop the main VM first");
             if build.clicked() {
                 let name = self.app.clone();
-                self.worker.job(&format!("Building {name}"), move |vm| {
-                    vm.build(&name)?;
+                let home = self.worker.home.clone();
+                self.worker.job(&format!("Building {name}"), move |_| {
+                    Vm::new(&home, Config::load(&home)?)?.build(&name)?;
                     Ok(format!("Built {name}."))
                 });
             }

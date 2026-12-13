@@ -12,13 +12,18 @@ use cabin_core::config::Config;
 use cabin_core::control;
 use cabin_core::input::Point;
 use cabin_core::report::{Reports, Step};
-use cabin_core::vm::{State, Vm};
+use cabin_core::vm::{self, State, Vm};
 use eframe::egui;
 
 /// What the window shows.
 #[derive(Default)]
 pub struct Info {
+    /// The VM picked in the window.
     pub vm: Option<State>,
+    /// Every VM that runs, for the picker.
+    pub running: Vec<State>,
+    /// Every VM there is, running or not.
+    pub names: Vec<String>,
     pub ram_used: u32,
     pub cpu: u32,
     pub paused: bool,
@@ -44,6 +49,8 @@ pub enum Event {
 pub struct Worker {
     pub home: PathBuf,
     info: Arc<Mutex<Info>>,
+    /// The VM the window shows and controls.
+    selected: Arc<Mutex<String>>,
     /// Whether the live picture is on screen.
     pub watching: Arc<AtomicBool>,
     ctx: egui::Context,
@@ -54,6 +61,7 @@ impl Worker {
         let worker = Self {
             home,
             info: Arc::default(),
+            selected: Arc::new(Mutex::new(vm::MAIN.to_owned())),
             watching: Arc::default(),
             ctx,
         };
@@ -70,8 +78,26 @@ impl Worker {
         self.info.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    pub fn selected(&self) -> String {
+        self.selected
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Shows and controls another VM from now on.
+    pub fn select(&self, name: &str) {
+        *self.selected.lock().unwrap_or_else(|e| e.into_inner()) = name.to_owned();
+        let mut info = self.info();
+        info.vm = None;
+        info.frame = None;
+        info.ram_used = 0;
+        info.cpu = 0;
+    }
+
+    /// The VM picked in the window.
     pub fn vm(&self) -> Result<Vm> {
-        Vm::new(&self.home, Config::load(&self.home)?)
+        Vm::named(&self.home, Config::load(&self.home)?, &self.selected())
     }
 
     /// Runs one slow task at a time and shows its result.
@@ -98,7 +124,12 @@ impl Worker {
     fn poll(&self) {
         let mut last = None;
         let mut round = 0_u32;
+        let mut shown = self.selected();
         loop {
+            if shown != self.selected() {
+                shown = self.selected();
+                last = None;
+            }
             let state = self.vm().and_then(|vm| vm.state()).ok();
             // Asking Debian costs more than looking at files, so do it less often.
             if state.is_none() {
@@ -117,7 +148,15 @@ impl Worker {
                 .and_then(|dir| Reports::steps(&dir).ok())
                 .unwrap_or_default();
             let snapshots = self.vm().and_then(|vm| vm.snapshots()).unwrap_or_default();
+            let running = Vm::running(&self.home);
+            let names = Vm::names(&self.home).unwrap_or_default();
             let mut info = self.info();
+            if shown != self.selected() {
+                // The owner picked another VM while this one was asked.
+                continue;
+            }
+            info.running = running;
+            info.names = names;
             if state.is_none() {
                 info.frame = None;
                 info.cpu = 0;
@@ -146,11 +185,15 @@ impl Worker {
     }
 
     fn show_screen(&self) -> Result<()> {
+        let shown = self.selected();
         let mut screen = self.vm()?.screen()?;
-        while self.watching.load(Ordering::Relaxed) {
+        while self.watching.load(Ordering::Relaxed) && shown == self.selected() {
             screen.update()?;
             let size = [screen.width, screen.height];
             let image = egui::ColorImage::from_rgba_premultiplied(size, &screen.pixels);
+            if shown != self.selected() {
+                break;
+            }
             self.info().frame = Some(image);
             self.ctx.request_repaint();
             thread::sleep(Duration::from_millis(60));

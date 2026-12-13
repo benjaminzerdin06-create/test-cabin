@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, ensure};
 use cabin_core::input::Point;
 use cabin_core::report::{Kind, Reports};
-use cabin_core::{apps, config, config::Config, control, doctor, ssh, vm::Disk, vm::Vm};
+use cabin_core::{apps, config, config::Config, control, doctor, lan, ssh, vm, vm::Disk, vm::Vm};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 
@@ -19,6 +19,9 @@ struct Cli {
     /// Print JSON instead of text.
     #[arg(long, global = true)]
     json: bool,
+    /// Which VM to use. Others are created on first `up`, like `--vm client`.
+    #[arg(long, env = "CABIN_VM", global = true, default_value = vm::MAIN)]
+    vm: String,
     #[command(subcommand)]
     command: Cmd,
 }
@@ -44,7 +47,16 @@ enum Cmd {
         speed: Speed,
     },
     /// Shut the VM down.
-    Down,
+    Down {
+        /// Shut every VM down.
+        #[arg(long)]
+        all: bool,
+    },
+    /// List the running VMs with their RAM and private network address.
+    Vms,
+    /// Run the private network between the VMs. Started by `up` itself.
+    #[command(name = lan::SWITCH_ARG, hide = true)]
+    LanSwitch { dir: PathBuf },
     /// Throw away every change since setup. Leaves the VM off.
     Reset,
     /// Show whether the VM is running and how much RAM it uses.
@@ -159,6 +171,8 @@ impl Cmd {
             self,
             Self::Doctor
                 | Self::Apps
+                | Self::Vms
+                | Self::LanSwitch { .. }
                 | Self::Status
                 | Self::Ps
                 | Self::Logs { .. }
@@ -179,6 +193,12 @@ struct Speed {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if let Cmd::LanSwitch { dir } = &cli.command {
+        return match lan::serve(dir) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => ExitCode::FAILURE,
+        };
+    }
     let json = cli.json;
     let action = cli.command.is_action();
     let home = cli.home.clone().or_else(locate_home);
@@ -218,6 +238,8 @@ fn run(cli: Cli) -> Result<u8> {
         None => locate_home().context("cabin.toml not found; pass --home")?,
     };
     let config = Config::load(&home)?;
+    let vm_name = cli.vm.clone();
+    let open = |config: Config| Vm::named(&home, config, &vm_name);
     let say = |value: Value, text: &str| {
         if cli.json {
             println!("{value}");
@@ -267,24 +289,55 @@ fn run(cli: Cli) -> Result<u8> {
                 }
                 None => ram,
             };
-            let mut vm = Vm::new(&home, config)?;
+            let mut vm = open(config)?;
             vm.emulate = speed.emulate;
             let state = vm.up(ram, Disk::Work)?;
-            let text = format!("The VM is running with {ram} MB of RAM.");
+            let lan = state.lan.map(|lan| lan.address()).unwrap_or_default();
+            let text = format!(
+                "The VM {} is running with {ram} MB of RAM. Its private network address is {lan}.",
+                state.name
+            );
             say(serde_json::to_value(state)?, &text);
         }
-        Cmd::Down => {
-            Vm::new(&home, config)?.down()?;
-            say(json!({ "ok": true }), "The VM is off.");
+        Cmd::Down { all } => {
+            if all {
+                for state in Vm::running(&home) {
+                    Vm::named(&home, config.clone(), &state.name)?.down()?;
+                }
+                say(json!({ "ok": true }), "Every VM is off.");
+            } else {
+                open(config)?.down()?;
+                say(json!({ "ok": true }), &format!("The VM {vm_name} is off."));
+            }
         }
+        Cmd::Vms => {
+            let running = Vm::running(&home);
+            let lines: Vec<_> = running
+                .iter()
+                .map(|state| {
+                    let lan = state.lan.map(|lan| lan.address()).unwrap_or_default();
+                    format!("{:<20} {:>5} MB  {lan}", state.name, state.ram_mb)
+                })
+                .collect();
+            let text = if lines.is_empty() {
+                "No VM is running.".to_owned()
+            } else {
+                lines.join("\n")
+            };
+            say(json!({ "vms": running }), &text);
+        }
+        Cmd::LanSwitch { .. } => unreachable!("handled in main"),
         Cmd::Reset => {
-            Vm::new(&home, config)?.reset()?;
+            open(config)?.reset()?;
             say(json!({ "ok": true }), "The VM is clean again, and off.");
         }
         Cmd::Status => {
-            let vm = Vm::new(&home, config)?;
+            let vm = open(config)?;
             if !vm.is_running() {
-                say(json!({ "running": false }), "The VM is off.");
+                say(
+                    json!({ "running": false }),
+                    &format!("The VM {vm_name} is off."),
+                );
                 return Ok(0);
             }
             let state = vm.state()?;
@@ -293,18 +346,21 @@ fn run(cli: Cli) -> Result<u8> {
                 .trim()
                 .parse()
                 .context("the VM is running but does not answer")?;
-            let text = format!("The VM is running and uses {used} of {} MB.", state.ram_mb);
+            let text = format!(
+                "The VM {vm_name} is running and uses {used} of {} MB.",
+                state.ram_mb
+            );
             say(
                 json!({ "running": true, "used_mb": used, "vm": state }),
                 &text,
             );
         }
         Cmd::Network { state } => {
-            Vm::new(&home, config)?.set_online(state == "on")?;
+            open(config)?.set_online(state == "on")?;
             say(json!({ "ok": true }), &format!("The network is {state}."));
         }
         Cmd::Snapshot(command) => {
-            let vm = Vm::new(&home, config)?;
+            let vm = open(config)?;
             let text = match command {
                 Snapshot::List => {
                     let mut list = Vec::new();
@@ -344,7 +400,7 @@ fn run(cli: Cli) -> Result<u8> {
                         .context("run `cabin test start NAME` first")?;
                     let shot = format!("{}.png", Reports::steps(&dir)?.len());
                     // A crashed VM is a result too, so the picture is optional.
-                    let taken = Vm::new(&home, config)
+                    let taken = open(config)
                         .and_then(|vm| vm.input()?.screenshot(&dir.join(&shot)))
                         .is_ok();
                     reports.add(Kind::Check, &text, !fail, taken.then_some(shot))?;
@@ -365,7 +421,7 @@ fn run(cli: Cli) -> Result<u8> {
             }
         }
         Cmd::Exec { command } => {
-            let mut ssh = Vm::new(&home, config)?.ssh(&ssh::join(&command))?;
+            let mut ssh = open(config)?.ssh(&ssh::join(&command))?;
             if !cli.json {
                 let code = ssh.status()?.code().unwrap_or(255);
                 ensure!(
@@ -388,44 +444,45 @@ fn run(cli: Cli) -> Result<u8> {
         }
         Cmd::Build { name } => {
             eprintln!("Building {name}. The first build takes several minutes.");
+            // Builds always run on the main VM; every VM can open the result.
             let log = Vm::new(&home, config)?.build(&name)?;
             let text = format!("Built {name}. Open it with `cabin open {name}`.");
             say(json!({ "ok": true, "log": log }), &text);
         }
         Cmd::Open { name } => {
-            Vm::new(&home, config)?.open(&name)?;
+            open(config)?.open(&name)?;
             say(json!({ "ok": true }), &format!("Started {name}."));
         }
         Cmd::Launch { name, command } => {
             let script = apps::launch(&name, &command)?;
-            Vm::new(&home, config)?.output(&script)?;
+            open(config)?.output(&script)?;
             say(json!({ "ok": true }), &format!("Started {name}."));
         }
         Cmd::Kill { name } => {
-            Vm::new(&home, config)?.output(&apps::stop(&name)?)?;
+            open(config)?.output(&apps::stop(&name)?)?;
             say(json!({ "ok": true }), &format!("Stopped {name}."));
         }
         Cmd::Logs { name, lines } => {
-            let text = Vm::new(&home, config)?.output(&apps::logs(&name, lines)?)?;
+            let text = open(config)?.output(&apps::logs(&name, lines)?)?;
             say(json!({ "log": text }), text.trim_end());
         }
         Cmd::Ps => {
-            let text = Vm::new(&home, config)?.output(apps::LIST)?;
+            let text = open(config)?.output(apps::LIST)?;
             let list = rows(&text, ["name", "state", "exit_code"]);
             say(json!({ "apps": list }), text.trim_end());
         }
         Cmd::Windows => {
-            let text = Vm::new(&home, config)?.output(apps::WINDOWS)?;
+            let text = open(config)?.output(apps::WINDOWS)?;
             let list = rows(&text, ["id", "x", "y", "width", "height", "title"]);
             say(json!({ "windows": list }), text.trim_end());
         }
         Cmd::Screenshot { file } => {
-            Vm::new(&home, config)?.input()?.screenshot(&file)?;
+            open(config)?.input()?.screenshot(&file)?;
             let file = std::path::absolute(file)?;
             say(json!({ "file": file }), &file.display().to_string());
         }
         Cmd::Move { x, y } => {
-            Vm::new(&home, config)?.input()?.move_to(Point { x, y })?;
+            open(config)?.input()?.move_to(Point { x, y })?;
             say(json!({ "ok": true }), "Moved.");
         }
         Cmd::Click {
@@ -434,26 +491,26 @@ fn run(cli: Cli) -> Result<u8> {
             button,
             times,
         } => {
-            let mut input = Vm::new(&home, config)?.input()?;
+            let mut input = open(config)?.input()?;
             input.click(Point { x, y }, &button, times)?;
             say(json!({ "ok": true }), "Clicked.");
         }
         Cmd::Drag { x, y, to_x, to_y } => {
-            let mut input = Vm::new(&home, config)?.input()?;
+            let mut input = open(config)?.input()?;
             input.drag(Point { x, y }, Point { x: to_x, y: to_y })?;
             say(json!({ "ok": true }), "Dragged.");
         }
         Cmd::Scroll { x, y, notches } => {
-            let mut input = Vm::new(&home, config)?.input()?;
+            let mut input = open(config)?.input()?;
             input.scroll(Point { x, y }, notches)?;
             say(json!({ "ok": true }), "Scrolled.");
         }
         Cmd::Key { combo } => {
-            Vm::new(&home, config)?.input()?.key(&combo)?;
+            open(config)?.input()?.key(&combo)?;
             say(json!({ "ok": true }), "Pressed.");
         }
         Cmd::Type { text } => {
-            Vm::new(&home, config)?.input()?.type_text(&text)?;
+            open(config)?.input()?.type_text(&text)?;
             say(json!({ "ok": true }), "Typed.");
         }
     }
